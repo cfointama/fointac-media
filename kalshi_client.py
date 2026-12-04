@@ -45,9 +45,12 @@ class KalshiClient:
             return serialization.load_pem_private_key(f.read(), password=None)
 
     def _auth_headers(self, method, path):
-        """Kalshi signs timestamp + METHOD + path (no query) with RSA-PSS SHA-256."""
+        """Kalshi signs timestamp + METHOD + path (no query).
+
+        RSA keys sign with RSA-PSS SHA-256; Ed25519 keys sign the message directly.
+        """
         from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 
         if not (self.key_id and self.private_key):
             raise RuntimeError(
@@ -56,14 +59,17 @@ class KalshiClient:
             )
         timestamp = str(int(time.time() * 1000))
         message = (timestamp + method.upper() + path).encode()
-        signature = self.private_key.sign(
-            message,
-            padding.PSS(
-                mgf=padding.MGF1(hashes.SHA256()),
-                salt_length=padding.PSS.DIGEST_LENGTH,
-            ),
-            hashes.SHA256(),
-        )
+        if isinstance(self.private_key, ed25519.Ed25519PrivateKey):
+            signature = self.private_key.sign(message)
+        else:
+            signature = self.private_key.sign(
+                message,
+                padding.PSS(
+                    mgf=padding.MGF1(hashes.SHA256()),
+                    salt_length=padding.PSS.DIGEST_LENGTH,
+                ),
+                hashes.SHA256(),
+            )
         return {
             "KALSHI-ACCESS-KEY": self.key_id,
             "KALSHI-ACCESS-TIMESTAMP": timestamp,
