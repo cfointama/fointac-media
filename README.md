@@ -39,3 +39,10 @@ Model assumptions (forecast bias and spread, volatility scaling) are starting
 guesses. Before any real money is used they need backtesting on settled
 markets, and at least ~100 settled paper trades should beat the market-price
 baseline on Brier score after fees.
+
+### Slack updates
+
+`scan --slack` and `monitor --slack` post a short summary to Slack through an
+incoming webhook. Set the webhook URL in the `SLACK_WEBHOOK_URL` environment
+variable. Anyone with the URL can post to your channel, so never commit it or
+paste it in chat. If posting fails, the scan still runs.

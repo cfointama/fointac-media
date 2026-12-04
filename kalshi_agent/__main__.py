@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 from kalshi_client import KalshiClient
 
-from . import account, paper, performance
+from . import account, notify, paper, performance
 from .config import KILL_SWITCH, MODE
 from .db import Journal, now
 from .monitor import recommend
@@ -108,27 +108,43 @@ def cmd_scan(a, j, c):
         print("\n" + fmt_opp(o, v))
     if not any(v["decision"] == "PAPER TRADE" for _, v in results):
         print("\nRESULT: NO TRADE - nothing passed all three validation passes.")
+    if a.slack:
+        ok, msg = notify.post_slack(notify.scan_summary(scan_id, MODE, results, halt, tally))
+        j.audit("slack", {"ok": ok, "detail": msg})
+        print(f"\nSlack: {msg}")
 
 
 def cmd_monitor(a, j, c):
+    out = []
     for t, side, res, pnl in paper.settle_trades(j, c):
-        print(f"settled {t} {side}: result {res}, pnl {pnl:+.2f}")
+        out.append(f"settled {t} {side}: result {res}, pnl {pnl:+.2f}")
     open_ = j.rows("SELECT * FROM trades WHERE mode='paper' AND status='open'")
     if not open_:
-        print("no open paper positions")
-        return
+        out.append("no open paper positions")
+    else:
+        out += _monitor_open(j, c, open_)
+    print("\n".join(out))
+    if a.slack and (len(out) > 1 or out[0] != "no open paper positions"):
+        ok, msg = notify.post_slack("*Kalshi agent monitor* (paper)\n" + "\n".join(f"• {x}" for x in out))
+        j.audit("slack", {"ok": ok, "detail": msg})
+        print(f"Slack: {msg}")
+
+
+def _monitor_open(j, c, open_):
+    out = []
     opps = {(o["ticker"], o["side"]): o for o in scan(c, log=lambda *_: None)}
     for t in open_:
         o = opps.get((t["ticker"], t["side"]))
         m = c.get_market(t["ticker"])["market"]
         bid = float(m["yes_bid_dollars"] if t["side"] == "yes" else m["no_bid_dollars"])
         if o is None:
-            print(f"{t['ticker']} {t['side']}: market no longer priceable by the model -> HOLD (awaiting settlement)")
+            out.append(f"{t['ticker']} {t['side']}: market no longer priceable by the model -> HOLD (awaiting settlement)")
             continue
         mins = (datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")) - datetime.now(timezone.utc)).total_seconds() / 60
         action, why = recommend(t, o["p_est"], o["p_low"], bid, mins)
         j.audit("monitor", {"trade_id": t["id"], "action": action, "why": why})
-        print(f"{t['ticker']} {t['side']} x{t['count']}: {action} - {why}")
+        out.append(f"{t['ticker']} {t['side']} x{t['count']}: {action} - {why}")
+    return out
 
 
 def cmd_report(a, j, c):
@@ -161,7 +177,9 @@ def main():
     p = sub.add_parser("init"); p.add_argument("--equity", type=float)
     sub.add_parser("audit")
     p = sub.add_parser("scan"); p.add_argument("--top", type=int, default=8)
-    sub.add_parser("monitor"); sub.add_parser("report")
+    p.add_argument("--slack", action="store_true", help="post a summary to SLACK_WEBHOOK_URL")
+    p = sub.add_parser("monitor"); p.add_argument("--slack", action="store_true")
+    sub.add_parser("report")
     p = sub.add_parser("kill"); p.add_argument("state", choices=["on", "off"])
     a = ap.parse_args()
     j = Journal()
