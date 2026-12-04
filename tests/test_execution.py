@@ -24,13 +24,21 @@ def test_cutover(monkeypatch):
 
 
 class FakeClient:
-    def __init__(self, ask_no_bid=0.14, fill="1.50"):
+    def __init__(self, ask_no_bid=0.14, fill="1.50", shard=2, shard_cash=None, error=None):
         self.posted = []
         self.ask_no_bid = ask_no_bid
         self.fill = fill
+        self.shard = shard
+        self.shard_cash = {2: "63.28"} if shard_cash is None else shard_cash
+        self.error = error
 
-    def get_balance(self):
-        return {"balance_dollars": "63.28"}
+    def get_balance(self, exchange_index=None):
+        if exchange_index is None:
+            return {"balance_dollars": "63.28"}
+        return {"balance_dollars": self.shard_cash.get(exchange_index, "0.0000")}
+
+    def get_market(self, t):
+        return {"market": {"ticker": t, "exchange_index": self.shard}}
 
     def get_positions(self):
         return {"market_positions": [{"ticker": "LEGACY-1-A", "position_fp": "100", "market_exposure_dollars": "9.14"}]}
@@ -43,6 +51,8 @@ class FakeClient:
         if method == "GET":
             return {"orders": []}
         self.posted.append((path, body))
+        if self.error:
+            raise self.error
         return {"order_id": "o1", "fill_count": self.fill, "remaining_count": "0.00",
                 "average_fill_price": "0.1400", "average_fee_paid": "0.0084"}
 
@@ -56,6 +66,10 @@ def live(monkeypatch, tmp_path):
     monkeypatch.setattr(execution, "effective_mode", lambda: "live")
     monkeypatch.setattr(execution, "AUTO_EXECUTE", True)
     monkeypatch.setattr(execution, "KILL_SWITCH", tmp_path / "KILL")
+    # Keep tests independent of the real data/KILL_SWITCH file.
+    from kalshi_agent import risk
+    monkeypatch.setattr(risk.RiskEngine.__init__, "__defaults__",
+                        (risk.RiskEngine.__init__.__defaults__[0], tmp_path / "KILL"))
     j = Journal(tmp_path / "j.db")
     return j
 
@@ -105,3 +119,39 @@ def test_drawdown_halts_live(live):
     execution.init_live_baseline(c, live)
     live.set("live_peak_equity", 80.0)                   # equity 63.28 is >10% below peak
     assert execution.execute(c, live, OPP, 1)[0] == "BLOCKED" and not c.posted
+
+
+def test_no_cash_on_market_shard_blocks_before_sending(live):
+    # Weather markets live on shard 0; all cash sits on shard 2 (crypto).
+    c = FakeClient(shard=0)
+    execution.init_live_baseline(c, live)
+    status, why = execution.execute(c, live, OPP, 1)
+    assert status == "BLOCKED" and "shard 0" in why and not c.posted
+
+
+def test_shard_cash_caps_size(live):
+    c = FakeClient(shard_cash={2: "0.50"})
+    execution.init_live_baseline(c, live)
+    execution.execute(c, live, OPP, 50)
+    count = float(c.posted[0][1]["count"])
+    assert count * 0.86 <= 0.50
+
+
+class _HTTPError(Exception):
+    def __init__(self, code, text):
+        super().__init__(f"{code} error")
+        self.response = type("R", (), {"status_code": code, "text": text})()
+
+
+def test_exchange_refusal_is_rejected_not_unknown(live):
+    c = FakeClient(error=_HTTPError(400, '{"error":{"code":"insufficient_balance"}}'))
+    execution.init_live_baseline(c, live)
+    assert execution.execute(c, live, OPP, 1)[0] == "REJECTED"
+
+
+def test_server_error_or_timeout_stays_unknown(live):
+    c = FakeClient(error=_HTTPError(503, "unavailable"))
+    execution.init_live_baseline(c, live)
+    assert execution.execute(c, live, OPP, 1)[0] == "UNKNOWN"
+    c = FakeClient(error=TimeoutError("timed out"))
+    assert execution.execute(c, live, OPP, 1)[0] == "UNKNOWN"

@@ -107,8 +107,12 @@ class KalshiClient:
         return self.request("GET", f"/markets/{ticker}/orderbook")
 
     # --- Your account (needs API key) ---
-    def get_balance(self):
-        return self.request("GET", "/portfolio/balance", auth=True)
+    def get_balance(self, exchange_index=None):
+        """Account balance. Kalshi keeps a separate cash balance per exchange shard
+        (0 default/weather, 1 combos, 2 crypto & commodities, 3 some sports); pass
+        exchange_index to get the cash that can pay for orders on that shard."""
+        params = None if exchange_index is None else {"exchange_index": exchange_index}
+        return self.request("GET", "/portfolio/balance", auth=True, params=params)
 
     def get_positions(self):
         return self.request("GET", "/portfolio/positions", auth=True)

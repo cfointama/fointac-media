@@ -9,6 +9,8 @@ Orders are sent only when:
   * EV recomputed at that executable price still clears the quant threshold
   * the risk engine, run on the REAL account state, allows the size
   * no order with the same client_order_id exists (duplicate guard)
+  * the cash on the market's own exchange shard covers the order (Kalshi keeps a
+    separate balance per shard; an order is paid only from its market's shard)
 
 Orders are immediate-or-cancel limit orders: they fill now at or better than the
 limit, or not at all. Nothing is left resting on the book. A failed request is
@@ -18,6 +20,7 @@ V2 quotes everything on the YES leg: buying YES = side "bid" at the YES price,
 buying NO = side "ask" (sell YES) at YES price 1 - NO price.
 """
 
+import dataclasses
 import hashlib
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -98,6 +101,10 @@ def init_live_baseline(client, j: Journal):
 
 # ---------------- order placement ----------------
 
+# HTTP answers that mean the exchange rejected the order outright (nothing placed).
+# Timeouts, 5xx and 409 (possible duplicate) stay UNKNOWN and stop trading.
+DEFINITE_REJECT = {400, 401, 403, 404, 410, 422, 429}
+
 def execute(client, j: Journal, opp, validated_count, code=None, engine=None):
     """Try to buy `validated_count` of opp's side. Returns (status, detail)."""
     if effective_mode() != "live":
@@ -123,6 +130,12 @@ def execute(client, j: Journal, opp, validated_count, code=None, engine=None):
     if e.ev_conservative < STRATEGY.min_conservative_ev:
         return "BLOCKED", f"conservative EV at executable price {e.ev_conservative:+.3f}"
     state = live_state(client, j)
+    shard = int(client.get_market(opp["ticker"])["market"].get("exchange_index") or 0)
+    shard_cash = float(client.get_balance(exchange_index=shard)["balance_dollars"])
+    if shard_cash < e.cost * STRATEGY.contract_step:
+        return "BLOCKED", (f"no cash on exchange shard {shard} (${shard_cash:.2f}); "
+                           f"account cash ${state.cash:.2f} sits on other shards")
+    state = dataclasses.replace(state, cash=min(state.cash, shard_cash))
     d = (engine or RiskEngine()).size(state, opp["ticker"], opp["event_ticker"], opp["side"],
                                       e.cost, min(validated_count, size), STRATEGY.contract_step)
     if not d.ok:
@@ -141,8 +154,13 @@ def execute(client, j: Journal, opp, validated_count, code=None, engine=None):
     try:
         r = client.request("POST", "/portfolio/events/orders", auth=True, body=body)
     except Exception as exc:
-        detail = getattr(getattr(exc, "response", None), "text", "")[:300]
-        j.audit("live_order_error", {"client_order_id": coid, "error": str(exc), "body": detail})
+        resp = getattr(exc, "response", None)
+        detail = getattr(resp, "text", "")[:300]
+        code = getattr(resp, "status_code", None)
+        j.audit("live_order_error", {"client_order_id": coid, "error": str(exc), "status": code, "body": detail})
+        if code in DEFINITE_REJECT:
+            # The exchange answered and refused the order: nothing was placed.
+            return "REJECTED", f"exchange refused the order (HTTP {code}) {detail}"
         return "UNKNOWN", f"request failed ({exc}) {detail}; reconcile client_order_id {coid} before anything else"
 
     filled = float(r.get("fill_count") or 0)
