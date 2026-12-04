@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from .config import LIMITS, STRATEGY
 from .ev import evaluate, kelly_fraction, stress
+from .models.crypto import SERIES_SYMBOL
 from .risk import RiskEngine
 
 EXPECTED_SETTLEMENT_SOURCE = {"weather": "Weather Company", "crypto": "CF Benchmarks"}
@@ -39,7 +40,10 @@ def research_pass(opp, cfg=STRATEGY):
     for w in opp.get("warnings", []):
         notes.append(f"FAIL {w}")
     mid = opp.get("market_mid")
-    if mid is not None and opp["spread"] <= cfg.liquid_spread and abs(opp["p_est"] - mid) > cfg.max_unexplained_gap:
+    gap_limit = cfg.max_unexplained_gap
+    if opp["ticker"].split("-")[0] in SERIES_SYMBOL:      # BTC/ETH daily markets
+        gap_limit = min(gap_limit, cfg.crypto_daily_gap)
+    if mid is not None and opp["spread"] <= cfg.liquid_spread and abs(opp["p_est"] - mid) > gap_limit:
         notes.append(f"FAIL model {opp['p_est']:.2f} vs liquid market {mid:.2f}: gap too large to trust a "
                      "single model - more likely the model is missing information; needs a second independent source")
     return not any(n.startswith("FAIL") for n in notes), notes or ["evidence present and fresh"]

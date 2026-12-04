@@ -210,3 +210,13 @@ def test_new_loss_stops(tmp_path):
 def test_15m_strike_type():
     cdf = lambda x: norm_cdf((x - 100) / 5)
     assert math.isclose(strike_prob(cdf, "greater_or_equal", 100, None), 0.5)
+
+
+def test_crypto_daily_gap_is_tighter_than_weather(engine):
+    # model 0.99 vs liquid market 0.885 (Dec 4 losing trades): weather rule passes, crypto daily fails
+    base = dict(p_est=0.99, p_low=0.95, p_high=1.0, price=0.89, market_mid=0.885,
+                ev=evaluate("yes", 0.89, 0.99, 0.95, 1.0).ev)
+    assert validate(opp(**base), state(), engine)["research"][0]
+    crypto = opp(**base, ticker="KXBTCD-26DEC0417-T48199.99", event_ticker="KXBTCD-26DEC0417",
+                 category="crypto", rules="CF Benchmarks")
+    assert not validate(crypto, state(), engine)["research"][0]

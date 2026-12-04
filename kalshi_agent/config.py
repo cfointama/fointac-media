@@ -19,6 +19,10 @@ class RiskLimits:
     daily_loss_pct: float = 0.10      # halt new trades after this loss today (was 2%)
     weekly_loss_pct: float = 0.20     # (was 5%)
     max_drawdown_pct: float = 0.25    # suspend everything below peak * (1 - this) (was 10%)
+    # Owner, Dec 4 night: when BTC's realized 1-hour volatility is extreme, cap
+    # one 15-minute trade (and one window) at 5% instead of 20%.
+    extreme_vol_ann: float = 2.00     # 200% annualized
+    extreme_vol_fast_pct: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,9 @@ class StrategyConfig:
     # this is more likely wrong than the market. Treated as conflicting evidence.
     liquid_spread: float = 0.03
     max_unexplained_gap: float = 0.15
+    # BTC/ETH daily markets (KXBTCD/KXBTC/KXETHD/KXETH): tighter. On Dec 4 the model said
+    # ~0.99 vs a liquid market at 0.88-0.90 on five trades and 4 of 5 lost.
+    crypto_daily_gap: float = 0.08
 
 
 LIMITS = RiskLimits()

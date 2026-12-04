@@ -10,6 +10,7 @@
 """
 
 import argparse
+import dataclasses
 import json
 import uuid
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ from datetime import datetime, timezone
 from kalshi_client import KalshiClient
 
 from . import account, execution, notify, paper, performance
-from .config import AUTO_EXECUTE, FAST_STRATEGY, KILL_SWITCH, MODE, effective_mode, is_fast
+from .config import AUTO_EXECUTE, FAST_STRATEGY, LIMITS, KILL_SWITCH, MODE, effective_mode, is_fast
 from .db import Journal, now
 from .monitor import recommend
 from .risk import RiskEngine
@@ -200,7 +201,14 @@ def cmd_fast(a, j, c):
 
     # 2) entries
     state = execution.live_state(c, j)
-    engine = RiskEngine()
+    rv_ann = f.rv_min * (365 * 24 * 60) ** 0.5
+    limits = LIMITS
+    if rv_ann > LIMITS.extreme_vol_ann:
+        limits = dataclasses.replace(LIMITS, fast_trade_pct=LIMITS.extreme_vol_fast_pct,
+                                     fast_event_pct=LIMITS.extreme_vol_fast_pct)
+        out.append(f"EXTREME VOL {rv_ann:.0%} > {LIMITS.extreme_vol_ann:.0%}: 15-min cap cut to "
+                   f"{LIMITS.extreme_vol_fast_pct:.0%} per trade")
+    engine = RiskEngine(limits)
     halt = engine.halt_reasons(state)
     best = None
     for o in sorted(opps, key=lambda o: -o["ev_conservative"]):
@@ -209,7 +217,7 @@ def cmd_fast(a, j, c):
         v = validate(o, state, engine, FAST_STRATEGY)
         if v["decision"] == "PAPER TRADE":
             v["decision"] = "LIVE TRADE"
-            v["execution"] = execution.execute(c, j, o, v["count"], cfg=FAST_STRATEGY)
+            v["execution"] = execution.execute(c, j, o, v["count"], engine=engine, cfg=FAST_STRATEGY)
             e = v["ev"]
             out.append(f"LIVE ORDER {o['ticker']} {o['side']} x{v['count']:.2f} <= {o['price']:.2f} "
                        f"(P {e.p_win:.3f} [{e.p_low:.3f}-{e.p_high:.3f}], cons. EV {e.ev_conservative:+.3f}, "
