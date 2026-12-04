@@ -15,8 +15,8 @@ from datetime import datetime, timezone
 
 from kalshi_client import KalshiClient
 
-from . import account, notify, paper, performance
-from .config import KILL_SWITCH, MODE
+from . import account, execution, notify, paper, performance
+from .config import AUTO_EXECUTE, KILL_SWITCH, MODE, effective_mode
 from .db import Journal, now
 from .monitor import recommend
 from .risk import RiskEngine
@@ -40,6 +40,8 @@ def fmt_opp(o, v):
         lines.append(f"  {name:8} {'PASS' if ok else 'FAIL'}: " + " | ".join(notes))
     lines.append(f"  DECISION: {v['decision']}" + (f"  size {v['count']:.2f} (max loss ${v['count'] * e.cost:.2f})"
                                                      if v["count"] else ""))
+    if v.get("execution"):
+        lines.append(f"  EXECUTION: {v['execution'][0]} {str(v['execution'][1])[:300]}")
     return "\n".join(lines)
 
 
@@ -61,9 +63,13 @@ def cmd_audit(a, j, c):
 
 def cmd_scan(a, j, c):
     scan_id = uuid.uuid4().hex[:8]
-    print(f"scan {scan_id} at {now()} (mode: {MODE})")
+    mode = effective_mode()
+    print(f"scan {scan_id} at {now()} (mode: {mode}{', automatic' if mode == 'live' and AUTO_EXECUTE else ''})")
+    if mode == "live" and execution.init_live_baseline(c, j):
+        print("live baseline set:", j.get("live_peak_equity"), "legacy excluded:", j.get("live_legacy_tickers"))
     opps = scan(c)
-    state = paper.paper_state(j)
+    get_state = (lambda: execution.live_state(c, j)) if mode == "live" else (lambda: paper.paper_state(j))
+    state = get_state()
     engine = RiskEngine()
     halt = engine.halt_reasons(state)
     if halt:
@@ -82,18 +88,27 @@ def cmd_scan(a, j, c):
             decision=v["decision"], validation={k: v[k] for k in ("research", "quant", "risk")},
             sources=o["sources"], model=o["model"]))
         if v["decision"] == "PAPER TRADE":
-            thesis = (f"model P(win) {o['p_est']:.3f} [{o['p_low']:.3f}-{o['p_high']:.3f}] vs cost "
-                      f"{v['ev'].cost:.3f}; inputs {json.dumps(o['model'])}")
-            paper.open_trade(j, o, v["count"], thesis)
-            state = paper.paper_state(j)  # exposure changed
+            if mode == "paper":
+                thesis = (f"model P(win) {o['p_est']:.3f} [{o['p_low']:.3f}-{o['p_high']:.3f}] vs cost "
+                          f"{v['ev'].cost:.3f}; inputs {json.dumps(o['model'])}")
+                paper.open_trade(j, o, v["count"], thesis)
+                v["execution"] = ("PAPER", "simulated fill at ask")
+            elif mode == "live":
+                v["decision"] = "LIVE TRADE"
+                v["execution"] = execution.execute(c, j, o, v["count"])
+                print(f"LIVE ORDER {o['ticker']} {o['side']} x{v['count']}: {v['execution']}")
+            else:
+                v["decision"] = "WATCH"
+                v["execution"] = ("NONE", "after live cutover but live mode not enabled: no trade")
+            state = get_state()  # exposure changed
         results.append((o, v))
     n_pos = sum(o["ev"] > 0 for o in opps)
     print(f"\n{len(opps)} priced contract sides; {n_pos} with positive point EV; "
           f"decisions: " + json.dumps({d: sum(v['decision'] == d for _, v in results)
-                                       for d in ("PAPER TRADE", "WATCH", "REJECT")}))
+                                       for d in ("PAPER TRADE", "LIVE TRADE", "WATCH", "REJECT")}))
     tally = {}
     for o, v in results:
-        if v["decision"] != "PAPER TRADE":
+        if v["decision"] not in ("PAPER TRADE", "LIVE TRADE"):
             for name in ("research", "quant", "risk"):
                 for n in v[name][1]:
                     if n.startswith("FAIL"):
@@ -102,30 +117,31 @@ def cmd_scan(a, j, c):
     print("why candidates failed (count of contract sides):")
     for k, n in sorted(tally.items(), key=lambda x: -x[1])[:15]:
         print(f"  {n:4}  {k}")
-    shown = sorted(results, key=lambda r: ({"PAPER TRADE": 0, "WATCH": 1, "REJECT": 2}[r[1]["decision"]],
+    shown = sorted(results, key=lambda r: ({"LIVE TRADE": 0, "PAPER TRADE": 0, "WATCH": 1, "REJECT": 2}[r[1]["decision"]],
                                            -r[0]["ev_conservative"]))[: a.top]
     for o, v in shown:
         print("\n" + fmt_opp(o, v))
-    if not any(v["decision"] == "PAPER TRADE" for _, v in results):
+    if not any(v["decision"] in ("PAPER TRADE", "LIVE TRADE") for _, v in results):
         print("\nRESULT: NO TRADE - nothing passed all three validation passes.")
     if a.slack:
-        ok, msg = notify.post_slack(notify.scan_summary(scan_id, MODE, results, halt, tally))
+        ok, msg = notify.post_slack(notify.scan_summary(scan_id, mode, results, halt, tally))
         j.audit("slack", {"ok": ok, "detail": msg})
         print(f"\nSlack: {msg}")
 
 
 def cmd_monitor(a, j, c):
     out = []
-    for t, side, res, pnl in paper.settle_trades(j, c):
-        out.append(f"settled {t} {side}: result {res}, pnl {pnl:+.2f}")
-    open_ = j.rows("SELECT * FROM trades WHERE mode='paper' AND status='open'")
+    for mode in ("paper", "live"):
+        for t, side, res, pnl in paper.settle_trades(j, c, mode):
+            out.append(f"settled {mode.upper()} {t} {side}: result {res}, pnl {pnl:+.2f}")
+    open_ = j.rows("SELECT * FROM trades WHERE status='open'")
     if not open_:
         out.append("no open paper positions")
     else:
         out += _monitor_open(j, c, open_)
     print("\n".join(out))
     if a.slack and (len(out) > 1 or out[0] != "no open paper positions"):
-        ok, msg = notify.post_slack("*Kalshi agent monitor* (paper)\n" + "\n".join(f"• {x}" for x in out))
+        ok, msg = notify.post_slack("*Kalshi agent monitor*\n" + "\n".join(f"• {x}" for x in out))
         j.audit("slack", {"ok": ok, "detail": msg})
         print(f"Slack: {msg}")
 
@@ -143,14 +159,24 @@ def _monitor_open(j, c, open_):
         mins = (datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")) - datetime.now(timezone.utc)).total_seconds() / 60
         action, why = recommend(t, o["p_est"], o["p_low"], bid, mins)
         j.audit("monitor", {"trade_id": t["id"], "action": action, "why": why})
-        out.append(f"{t['ticker']} {t['side']} x{t['count']}: {action} - {why}")
+        out.append(f"{t['mode'].upper()} {t['ticker']} {t['side']} x{t['count']}: {action} - {why}")
     return out
 
 
 def cmd_report(a, j, c):
     trades = j.rows("SELECT * FROM trades WHERE mode='paper'")
+    live = j.rows("SELECT * FROM trades WHERE mode='live'")
     start = j.get("paper_start_equity")
     state = paper.paper_state(j)
+    if live or j.get("live_peak_equity") is not None:
+        ls = execution.live_state(c, j)
+        print(json.dumps({"LIVE": {"baseline_peak": j.get("live_peak_equity"), "equity": round(ls.equity, 2),
+                                   "cash": ls.cash, "open_positions": len(ls.open),
+                                   "halt_reasons": RiskEngine().halt_reasons(ls),
+                                   "metrics": performance.metrics(live, j.get("live_peak_equity"))}}, indent=1))
+        for t in live:
+            print(f"  LIVE #{t['id']} {t['status']:7} {t['ticker']:32} {t['side']:3} x{t['count']:<6} @ {t['price']:.2f} "
+                  f"pnl {t['pnl'] if t['pnl'] is not None else '-'}")
     print(json.dumps({"paper_start_equity": start, "equity": round(state.equity, 2),
                       "open_positions": len(state.open),
                       "open_worst_case_loss": round(sum(p.worst_case_loss for p in state.open), 2),

@@ -67,7 +67,7 @@ def state(**kw):
 
 @pytest.fixture
 def engine(tmp_path):
-    return RiskEngine(RiskLimits(), kill_switch_path=tmp_path / "KILL")
+    return RiskEngine(RiskLimits(max_trade_pct=0.005, max_event_pct=0.01), kill_switch_path=tmp_path / "KILL")
 
 
 def test_per_trade_cap(engine):

@@ -28,16 +28,19 @@ def post_slack(text):
 
 
 def scan_summary(scan_id, mode, results, halt, tally, top=3):
-    trades = [(o, v) for o, v in results if v["decision"] == "PAPER TRADE"]
+    trades = [(o, v) for o, v in results if v["decision"] in ("PAPER TRADE", "LIVE TRADE")]
     watch = sum(v["decision"] == "WATCH" for _, v in results)
-    lines = [f"*Kalshi agent scan {scan_id}* (mode: {mode.upper()}, no real orders)"]
+    real = "REAL MONEY" if mode == "live" else "no real orders"
+    lines = [f"*Kalshi agent scan {scan_id}* (mode: {mode.upper()}, {real})"]
     if halt:
         lines.append(":octagonal_sign: Trading suspended: " + "; ".join(halt))
     lines.append(f"{len(results)} candidates with positive point EV -> "
-                 f"{len(trades)} paper trades, {watch} watch, {len(results) - len(trades) - watch} rejected")
+                 f"{len(trades)} trades, {watch} watch, {len(results) - len(trades) - watch} rejected")
     for o, v in trades[:top]:
         e = v["ev"]
-        lines.append(f"• PAPER {o['side'].upper()} `{o['ticker']}` x{v['count']:.2f} @ {o['price']:.2f} | "
+        ex = v.get("execution", ("", ""))
+        tag = "PAPER" if v["decision"] == "PAPER TRADE" else f"LIVE [{ex[0]}]"
+        lines.append(f"• {tag} {o['side'].upper()} `{o['ticker']}` x{v['count']:.2f} @ {o['price']:.2f} | "
                      f"P(win) {e.p_win:.2f} [{e.p_low:.2f}-{e.p_high:.2f}] | cons. EV {e.ev_conservative:+.3f}/contract | "
                      f"max loss ${v['count'] * e.cost:.2f}")
     if not trades:

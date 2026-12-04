@@ -53,17 +53,17 @@ def open_trade(j: Journal, opp, count, thesis):
     return tid
 
 
-def settle_trades(j: Journal, client):
-    """Settle open paper trades whose markets have a result."""
+def settle_trades(j: Journal, client, mode="paper"):
+    """Settle open trades (paper or live) whose markets have a result."""
     done = []
-    for t in j.rows("SELECT * FROM trades WHERE mode='paper' AND status='open'"):
+    for t in j.rows("SELECT * FROM trades WHERE mode=? AND status='open'", mode):
         m = client.get_market(t["ticker"])["market"]
         if m.get("result") in ("yes", "no"):
             win = m["result"] == t["side"]
             pnl = (t["count"] if win else 0.0) - t["cost"] * t["count"]
             j.update("trades", t["id"], status="settled", result=m["result"], pnl=round(pnl, 4),
                      closed_ts=now())
-            j.audit("paper_settle", {"trade_id": t["id"], "result": m["result"], "pnl": pnl})
+            j.audit(f"{mode}_settle", {"trade_id": t["id"], "result": m["result"], "pnl": pnl})
             done.append((t["ticker"], t["side"], m["result"], pnl))
     return done
 
