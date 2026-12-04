@@ -1,0 +1,178 @@
+import math
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from kalshi_agent.config import RiskLimits
+from kalshi_agent.ev import evaluate, kelly_fraction
+from kalshi_agent.fees import taker_fee
+from kalshi_agent.models import norm_cdf, strike_prob
+from kalshi_agent.monitor import recommend
+from kalshi_agent.performance import metrics
+from kalshi_agent.risk import PortfolioState, Position, RiskEngine, correlation_group
+from kalshi_agent.validator import validate
+
+
+# ---------- fees / EV ----------
+
+def test_taker_fee_matches_kalshi_formula_rounded_up():
+    assert taker_fee(100, 0.50) == 1.75          # 0.07*100*0.25
+    assert taker_fee(1, 0.50) == 0.02            # 0.0175 rounds up to a cent
+    assert taker_fee(10, 0.90) == 0.07           # 0.063 -> 0.07
+    assert taker_fee(0, 0.5) == 0
+
+
+def test_ev_subtracts_price_fee_and_slippage():
+    e = evaluate("yes", 0.60, 0.70, 0.65, 0.75, count=100, slippage=0.01)
+    assert math.isclose(e.cost, 0.60 + taker_fee(100, 0.60) / 100 + 0.01)
+    assert math.isclose(e.ev, 0.70 - e.cost)
+    assert math.isclose(e.ev_conservative, 0.65 - e.cost)
+
+
+def test_high_probability_is_not_the_same_as_positive_ev():
+    e = evaluate("no", 0.97, 0.97, 0.95, 0.99)
+    assert e.p_win > 0.9 and e.ev < 0
+
+
+def test_kelly():
+    assert kelly_fraction(0.5, 0.6) == 0
+    assert math.isclose(kelly_fraction(0.6, 0.5), 0.2)
+
+
+# ---------- models ----------
+
+def test_discrete_temperature_buckets_sum_to_one():
+    mu, sd = 58.3, 2.0
+    cdf = lambda x: norm_cdf((x + 0.5 - mu) / sd)
+    buckets = [("less", None, 56), ("between", 56, 57), ("between", 58, 59),
+               ("between", 60, 61), ("between", 62, 63), ("greater", 63, None)]
+    total = sum(strike_prob(cdf, t, f, c, discrete=True) for t, f, c in buckets)
+    assert math.isclose(total, 1.0, abs_tol=1e-9)
+
+
+def test_continuous_greater_less_complement():
+    cdf = lambda x: norm_cdf((x - 100) / 5)
+    assert math.isclose(strike_prob(cdf, "greater", 103, None) + strike_prob(cdf, "less", None, 103), 1)
+
+
+# ---------- risk engine ----------
+
+def state(**kw):
+    base = dict(equity=100.0, cash=100.0, peak_equity=100.0, day_start_equity=100.0,
+                week_start_equity=100.0, open=[])
+    base.update(kw)
+    return PortfolioState(**base)
+
+
+@pytest.fixture
+def engine(tmp_path):
+    return RiskEngine(RiskLimits(), kill_switch_path=tmp_path / "KILL")
+
+
+def test_per_trade_cap(engine):
+    d = engine.size(state(), "KXHIGHNY-26DEC04-B58.5", "KXHIGHNY-26DEC04", "yes", 0.25, 1000)
+    assert d.ok and d.max_count * 0.25 <= 0.5 + 1e-9       # 0.5% of $100
+
+
+def test_event_cap_counts_existing_exposure(engine):
+    held = [Position("KXHIGHNY-26DEC04-B56.5", "KXHIGHNY-26DEC04", "yes", 1, 0.9)]
+    d = engine.size(state(open=held), "KXHIGHNY-26DEC04-B58.5", "KXHIGHNY-26DEC04", "yes", 0.25, 1000)
+    assert d.max_count * 0.25 <= 0.1 + 1e-9                 # $1 event cap - $0.90 used
+
+
+def test_btc_markets_on_same_day_share_a_bucket():
+    assert correlation_group("KXBTCD-26DEC0417-T50000", "KXBTCD-26DEC0417") == \
+           correlation_group("KXBTC-26DEC0409-B50000", "KXBTC-26DEC0409")
+
+
+def test_total_cap(engine):
+    held = [Position(f"X{i}-A-B", f"X{i}-A", "yes", 1, 0.99) for i in range(5)]
+    d = engine.size(state(open=held), "Y-A-B", "Y-A", "yes", 0.25, 1000)
+    assert "total" in d.reasons[0] and d.max_count * 0.25 <= 0.05 + 1e-9   # 4.95 of $5 used
+
+
+@pytest.mark.parametrize("kw,reason", [
+    (dict(equity=89.0, peak_equity=100.0, day_start_equity=89.0, week_start_equity=89.0), "drawdown"),
+    (dict(equity=97.9, day_start_equity=100.0), "daily"),
+    (dict(equity=94.9, day_start_equity=94.9, week_start_equity=100.0), "weekly"),
+])
+def test_loss_limits_halt_trading(engine, kw, reason):
+    d = engine.size(state(**kw), "A-B-C", "A-B", "yes", 0.25, 1)
+    assert not d.ok and any(reason in r for r in d.reasons)
+
+
+def test_kill_switch(engine, tmp_path):
+    (tmp_path / "KILL").write_text("on")
+    assert not engine.size(state(), "A-B-C", "A-B", "yes", 0.25, 1).ok
+
+
+def test_no_opposite_side_in_same_market(engine):
+    held = [Position("A-B-C", "A-B", "no", 1, 0.3)]
+    assert not engine.size(state(open=held), "A-B-C", "A-B", "yes", 0.25, 1).ok
+
+
+# ---------- validator ----------
+
+def opp(**kw):
+    t = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    o = dict(ticker="KXHIGHNY-26DEC04-B58.5", event_ticker="KXHIGHNY-26DEC04", category="weather",
+             side="yes", price=0.30, ask_size=500, spread=0.02, market_mid=0.31,
+             p_est=0.45, p_low=0.40, p_high=0.50, slippage=0.01, minutes_to_close=300,
+             rules="according to The Weather Company", warnings=[],
+             sources=[{"name": "NWS observations", "observed_at": t}])
+    e = evaluate(o["side"], o["price"], o["p_est"], o["p_low"], o["p_high"])
+    o["ev"] = e.ev
+    o.update(kw)
+    return o
+
+
+def test_good_trade_passes(engine):
+    v = validate(opp(market_mid=0.35), state(), engine)
+    assert v["decision"] == "PAPER TRADE" and 0 < v["count"] * v["ev"].cost <= 0.5
+
+
+def test_stale_data_rejected(engine):
+    old = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    v = validate(opp(sources=[{"name": "Coinbase spot", "observed_at": old}]), state(), engine)
+    assert v["decision"] != "PAPER TRADE" and not v["research"][0]
+
+
+def test_big_gap_to_liquid_market_is_not_trusted(engine):
+    v = validate(opp(market_mid=0.20, p_est=0.60, p_low=0.55, p_high=0.65,
+                     ev=evaluate("yes", 0.30, 0.60, 0.55, 0.65).ev), state(), engine)
+    assert not v["research"][0]
+
+
+def test_thin_edge_rejected(engine):
+    v = validate(opp(p_est=0.33, p_low=0.30, p_high=0.36, ev=evaluate("yes", 0.30, 0.33, 0.30, 0.36).ev),
+                 state(), engine)
+    assert v["decision"] != "PAPER TRADE" and not v["quant"][0]
+
+
+def test_macro_event_warning_rejects(engine):
+    v = validate(opp(warnings=["scheduled jobs report release"]), state(), engine)
+    assert v["decision"] != "PAPER TRADE"
+
+
+def test_halted_account_never_trades(engine):
+    v = validate(opp(), state(equity=80.0, day_start_equity=80, week_start_equity=80), engine)
+    assert v["decision"] != "PAPER TRADE"
+
+
+# ---------- monitor / performance ----------
+
+def test_monitor_exit_when_bid_beats_hold():
+    assert recommend({"count": 10, "p_est": 0.6}, 0.5, 0.45, 0.70, 60)[0] == "EXIT"
+    assert recommend({"count": 10, "p_est": 0.6}, 0.6, 0.55, 0.40, 60)[0] == "NO ACTION"
+
+
+def test_metrics_and_brier():
+    trades = [dict(status="settled", side="yes", result="yes", pnl=0.5, cost=0.5, count=1, p_est=0.8,
+                   market_mid=0.5, category="weather", closed_ts="2026-01-01"),
+              dict(status="settled", side="yes", result="no", pnl=-0.5, cost=0.5, count=1, p_est=0.6,
+                   market_mid=0.5, category="weather", closed_ts="2026-01-02")]
+    m = metrics(trades, 100)
+    assert m["trades"] == 2 and m["win_rate"] == 0.5
+    assert math.isclose(m["brier_model"], ((0.8 - 1) ** 2 + 0.6 ** 2) / 2)
+    assert math.isclose(m["brier_market_baseline"], 0.25)

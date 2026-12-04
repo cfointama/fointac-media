@@ -1,3 +1,5 @@
 *.pem
 .env
 __pycache__/
+data/
+.pytest_cache/

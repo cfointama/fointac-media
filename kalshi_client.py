@@ -78,14 +78,20 @@ class KalshiClient:
 
     def request(self, method, endpoint, auth=False, params=None, body=None):
         url = self.base_url + endpoint
-        headers = {"Content-Type": "application/json"}
-        if auth:
-            headers.update(self._auth_headers(method, urlparse(url).path))
-        resp = self.session.request(
-            method, url, headers=headers, params=params, json=body, timeout=30
-        )
-        resp.raise_for_status()
-        return resp.json()
+        for attempt in range(5):
+            headers = {"Content-Type": "application/json"}
+            if auth:
+                headers.update(self._auth_headers(method, urlparse(url).path))
+            resp = self.session.request(
+                method, url, headers=headers, params=params, json=body, timeout=30
+            )
+            # Retry rate limits and server errors on reads only; never blindly
+            # resend an order (the caller must reconcile first).
+            if method.upper() == "GET" and resp.status_code in (429, 500, 502, 503, 504) and attempt < 4:
+                time.sleep(0.5 * 2 ** attempt)
+                continue
+            resp.raise_for_status()
+            return resp.json()
 
     # --- Public market data ---
     def get_markets(self, limit=10, status="open", **filters):

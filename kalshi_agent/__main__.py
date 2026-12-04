@@ -1,0 +1,172 @@
+"""Command line:
+
+  python -m kalshi_agent init [--equity X]   start the paper account (default: real account equity)
+  python -m kalshi_agent audit               read-only audit of the real account
+  python -m kalshi_agent scan [--top N]      research, validate, rank, paper-trade the validated ones
+  python -m kalshi_agent monitor             settle finished paper trades, re-check open ones
+  python -m kalshi_agent report              performance metrics
+  python -m kalshi_agent kill on|off         emergency kill switch (blocks all new trades)
+"""
+
+import argparse
+import json
+import uuid
+from datetime import datetime, timezone
+
+from kalshi_client import KalshiClient
+
+from . import account, paper, performance
+from .config import KILL_SWITCH, MODE
+from .db import Journal, now
+from .monitor import recommend
+from .risk import RiskEngine
+from .scanner import scan
+from .validator import validate
+
+
+def fmt_opp(o, v):
+    e = v["ev"]
+    lines = [
+        f"{o['title']} [{o.get('subtitle')}]",
+        f"  ticker {o['ticker']}  side {o['side'].upper()}  ask {o['price']:.2f} (size {o['ask_size']:.0f}, spread {o['spread']:.2f})"
+        f"  closes {o['close_time'][5:16]}Z",
+        f"  P(win) {e.p_win:.3f}  range {e.p_low:.3f}-{e.p_high:.3f}  market-implied {o['market_mid'] if o['market_mid'] is None else round(o['market_mid'], 3)}",
+        f"  cost/contract {e.cost:.3f}  net EV {e.ev:+.3f}  conservative EV {e.ev_conservative:+.3f}"
+        f"  max loss/contract {e.cost:.3f}  profit if win {e.profit_if_win:.3f}",
+        f"  model inputs: {json.dumps(o['model'])}",
+    ]
+    for name in ("research", "quant", "risk"):
+        ok, notes = v[name][0], v[name][1]
+        lines.append(f"  {name:8} {'PASS' if ok else 'FAIL'}: " + " | ".join(notes))
+    lines.append(f"  DECISION: {v['decision']}" + (f"  size {v['count']:.2f} (max loss ${v['count'] * e.cost:.2f})"
+                                                     if v["count"] else ""))
+    return "\n".join(lines)
+
+
+def cmd_init(a, j, c):
+    eq = a.equity
+    if eq is None:
+        b = c.get_balance()
+        eq = float(b["balance_dollars"]) + float(b.get("portfolio_value_dollars", 0))
+    j.set("paper_start_equity", round(eq, 2))
+    j.audit("init", {"paper_start_equity": eq})
+    print(f"paper account initialised with ${eq:.2f}")
+
+
+def cmd_audit(a, j, c):
+    r = account.audit(c)
+    j.audit("account_audit", {k: v for k, v in r.items() if k != "open_positions"})
+    print(json.dumps(r, indent=1, default=str))
+
+
+def cmd_scan(a, j, c):
+    scan_id = uuid.uuid4().hex[:8]
+    print(f"scan {scan_id} at {now()} (mode: {MODE})")
+    opps = scan(c)
+    state = paper.paper_state(j)
+    engine = RiskEngine()
+    halt = engine.halt_reasons(state)
+    if halt:
+        print("TRADING SUSPENDED:", halt)
+    # Rank by conservative EV, then validate in order so the strongest get capital first.
+    opps.sort(key=lambda o: o["ev_conservative"], reverse=True)
+    results = []
+    for o in opps:
+        if o["ev"] <= 0:
+            continue  # negative even at our own point estimate: reject without full write-up
+        v = validate(o, state, engine)
+        j.insert("opportunities", dict(
+            ts=now(), scan_id=scan_id, ticker=o["ticker"], event_ticker=o["event_ticker"],
+            category=o["category"], side=o["side"], price=o["price"], p_est=o["p_est"],
+            p_low=o["p_low"], p_high=o["p_high"], ev=o["ev"], ev_conservative=o["ev_conservative"],
+            decision=v["decision"], validation={k: v[k] for k in ("research", "quant", "risk")},
+            sources=o["sources"], model=o["model"]))
+        if v["decision"] == "PAPER TRADE":
+            thesis = (f"model P(win) {o['p_est']:.3f} [{o['p_low']:.3f}-{o['p_high']:.3f}] vs cost "
+                      f"{v['ev'].cost:.3f}; inputs {json.dumps(o['model'])}")
+            paper.open_trade(j, o, v["count"], thesis)
+            state = paper.paper_state(j)  # exposure changed
+        results.append((o, v))
+    n_pos = sum(o["ev"] > 0 for o in opps)
+    print(f"\n{len(opps)} priced contract sides; {n_pos} with positive point EV; "
+          f"decisions: " + json.dumps({d: sum(v['decision'] == d for _, v in results)
+                                       for d in ("PAPER TRADE", "WATCH", "REJECT")}))
+    tally = {}
+    for o, v in results:
+        if v["decision"] != "PAPER TRADE":
+            for name in ("research", "quant", "risk"):
+                for n in v[name][1]:
+                    if n.startswith("FAIL"):
+                        key = f"{o['category']}/{name}: " + n[5:].split(":")[0].split(" by ")[0].split(" at ")[0][:60]
+                        tally[key] = tally.get(key, 0) + 1
+    print("why candidates failed (count of contract sides):")
+    for k, n in sorted(tally.items(), key=lambda x: -x[1])[:15]:
+        print(f"  {n:4}  {k}")
+    shown = sorted(results, key=lambda r: ({"PAPER TRADE": 0, "WATCH": 1, "REJECT": 2}[r[1]["decision"]],
+                                           -r[0]["ev_conservative"]))[: a.top]
+    for o, v in shown:
+        print("\n" + fmt_opp(o, v))
+    if not any(v["decision"] == "PAPER TRADE" for _, v in results):
+        print("\nRESULT: NO TRADE - nothing passed all three validation passes.")
+
+
+def cmd_monitor(a, j, c):
+    for t, side, res, pnl in paper.settle_trades(j, c):
+        print(f"settled {t} {side}: result {res}, pnl {pnl:+.2f}")
+    open_ = j.rows("SELECT * FROM trades WHERE mode='paper' AND status='open'")
+    if not open_:
+        print("no open paper positions")
+        return
+    opps = {(o["ticker"], o["side"]): o for o in scan(c, log=lambda *_: None)}
+    for t in open_:
+        o = opps.get((t["ticker"], t["side"]))
+        m = c.get_market(t["ticker"])["market"]
+        bid = float(m["yes_bid_dollars"] if t["side"] == "yes" else m["no_bid_dollars"])
+        if o is None:
+            print(f"{t['ticker']} {t['side']}: market no longer priceable by the model -> HOLD (awaiting settlement)")
+            continue
+        mins = (datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")) - datetime.now(timezone.utc)).total_seconds() / 60
+        action, why = recommend(t, o["p_est"], o["p_low"], bid, mins)
+        j.audit("monitor", {"trade_id": t["id"], "action": action, "why": why})
+        print(f"{t['ticker']} {t['side']} x{t['count']}: {action} - {why}")
+
+
+def cmd_report(a, j, c):
+    trades = j.rows("SELECT * FROM trades WHERE mode='paper'")
+    start = j.get("paper_start_equity")
+    state = paper.paper_state(j)
+    print(json.dumps({"paper_start_equity": start, "equity": round(state.equity, 2),
+                      "open_positions": len(state.open),
+                      "open_worst_case_loss": round(sum(p.worst_case_loss for p in state.open), 2),
+                      "halt_reasons": RiskEngine().halt_reasons(state),
+                      "metrics": performance.metrics(trades, start)}, indent=1))
+    for t in trades:
+        print(f"  #{t['id']} {t['status']:7} {t['ticker']:32} {t['side']:3} x{t['count']:<6} @ {t['price']:.2f} "
+              f"cost {t['cost'] * t['count']:.2f}  p {t['p_est']:.2f}  pnl {t['pnl'] if t['pnl'] is not None else '-'}")
+
+
+def cmd_kill(a, j, c):
+    KILL_SWITCH.parent.mkdir(parents=True, exist_ok=True)
+    if a.state == "on":
+        KILL_SWITCH.write_text(now())
+    elif KILL_SWITCH.exists():
+        KILL_SWITCH.unlink()
+    j.audit("kill_switch", {"state": a.state})
+    print(f"kill switch {a.state.upper()}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="kalshi_agent")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init"); p.add_argument("--equity", type=float)
+    sub.add_parser("audit")
+    p = sub.add_parser("scan"); p.add_argument("--top", type=int, default=8)
+    sub.add_parser("monitor"); sub.add_parser("report")
+    p = sub.add_parser("kill"); p.add_argument("state", choices=["on", "off"])
+    a = ap.parse_args()
+    j = Journal()
+    globals()[f"cmd_{a.cmd}"](a, j, KalshiClient())
+
+
+if __name__ == "__main__":
+    main()
