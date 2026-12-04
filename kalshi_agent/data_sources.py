@@ -1,7 +1,7 @@
 """External data, each result carrying its source URL and fetch time."""
 
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -90,7 +90,11 @@ def deribit_dvol(symbol):
 def coinbase_minute_closes(symbol, minutes=60):
     """Last `minutes` one-minute closes from Coinbase Exchange, oldest first."""
     url = f"https://api.exchange.coinbase.com/products/{symbol}-USD/candles"
-    rows = _get(url, params={"granularity": 60})          # [time, low, high, open, close, volume], newest first
+    end = _now()
+    start = end - timedelta(minutes=minutes + 10)
+    # An explicit range is required: without it Coinbase serves a cached copy minutes old.
+    rows = _get(url, params={"granularity": 60, "start": start.isoformat(timespec="seconds"),
+                             "end": end.isoformat(timespec="seconds")})   # [time, low, high, open, close, vol]
     rows = sorted(rows, key=lambda r: r[0])[-(minutes + 1):]
     closes = [float(r[4]) for r in rows]
     return source("Coinbase 1-min candles", f"{url}?granularity=60", closes,
