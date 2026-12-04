@@ -67,7 +67,9 @@ def state(**kw):
 
 @pytest.fixture
 def engine(tmp_path):
-    return RiskEngine(RiskLimits(max_trade_pct=0.005, max_event_pct=0.01), kill_switch_path=tmp_path / "KILL")
+    return RiskEngine(RiskLimits(max_trade_pct=0.005, max_event_pct=0.01, max_total_pct=0.05,
+                                 daily_loss_pct=0.02, weekly_loss_pct=0.05, max_drawdown_pct=0.10),
+                      kill_switch_path=tmp_path / "KILL")
 
 
 def test_per_trade_cap(engine):
@@ -176,3 +178,35 @@ def test_metrics_and_brier():
     assert m["trades"] == 2 and m["win_rate"] == 0.5
     assert math.isclose(m["brier_model"], ((0.8 - 1) ** 2 + 0.6 ** 2) / 2)
     assert math.isclose(m["brier_market_baseline"], 0.25)
+
+
+# ---------- BTC 15-minute markets (owner: up to 20% per trade) ----------
+
+def test_fast_market_allows_20pct_per_trade_others_keep_2pct(tmp_path):
+    eng = RiskEngine(RiskLimits(), kill_switch_path=tmp_path / "KILL")
+    d = eng.size(state(), "KXBTC15M-26DEC041500-00", "KXBTC15M-26DEC041500", "yes", 0.50, 1000)
+    assert d.ok and abs(d.max_count * 0.50 - 20.0) < 0.01           # 20% of $100
+    d = eng.size(state(), "KXBTCD-26DEC0417-T50000", "KXBTCD-26DEC0417", "yes", 0.50, 1000)
+    assert d.ok and d.max_count * 0.50 <= 2.0 + 1e-9                 # still 2%
+
+
+def test_fast_window_is_its_own_group_and_total_cap_25pct(tmp_path):
+    eng = RiskEngine(RiskLimits(), kill_switch_path=tmp_path / "KILL")
+    held = [Position("KXBTC15M-26DEC041500-00", "KXBTC15M-26DEC041500", "yes", 40, 20.0)]
+    d = eng.size(state(open=held), "KXBTC15M-26DEC041500-00", "KXBTC15M-26DEC041500", "yes", 0.5, 1000)
+    assert not d.ok                                                   # window already at 20%
+    d = eng.size(state(open=held), "KXBTC15M-26DEC041515-15", "KXBTC15M-26DEC041515", "yes", 0.5, 1000)
+    assert d.ok and d.max_count * 0.5 <= 5.0 + 1e-9                   # only 25% - 20% left in total
+
+
+def test_new_loss_stops(tmp_path):
+    eng = RiskEngine(RiskLimits(), kill_switch_path=tmp_path / "KILL")
+    assert eng.halt_reasons(state(equity=91.0, day_start_equity=100.0)) == []
+    assert any("daily" in r for r in eng.halt_reasons(state(equity=89.9, day_start_equity=100.0)))
+    assert any("drawdown" in r for r in eng.halt_reasons(
+        state(equity=74.0, peak_equity=100.0, day_start_equity=74.0, week_start_equity=74.0)))
+
+
+def test_15m_strike_type():
+    cdf = lambda x: norm_cdf((x - 100) / 5)
+    assert math.isclose(strike_prob(cdf, "greater_or_equal", 100, None), 0.5)

@@ -5,6 +5,7 @@
   python -m kalshi_agent scan [--top N]      research, validate, rank, paper-trade the validated ones
   python -m kalshi_agent monitor             settle finished paper trades, re-check open ones
   python -m kalshi_agent report              performance metrics
+  python -m kalshi_agent fast                BTC 15-minute markets: settle, sell early if better, enter (run every minute)
   python -m kalshi_agent kill on|off         emergency kill switch (blocks all new trades)
 """
 
@@ -16,11 +17,11 @@ from datetime import datetime, timezone
 from kalshi_client import KalshiClient
 
 from . import account, execution, notify, paper, performance
-from .config import AUTO_EXECUTE, KILL_SWITCH, MODE, effective_mode
+from .config import AUTO_EXECUTE, FAST_STRATEGY, KILL_SWITCH, MODE, effective_mode, is_fast
 from .db import Journal, now
 from .monitor import recommend
 from .risk import RiskEngine
-from .scanner import scan
+from .scanner import scan, scan_fast
 from .validator import validate
 
 
@@ -67,7 +68,7 @@ def cmd_scan(a, j, c):
     print(f"scan {scan_id} at {now()} (mode: {mode}{', automatic' if mode == 'live' and AUTO_EXECUTE else ''})")
     if mode == "live" and execution.init_live_baseline(c, j):
         print("live baseline set:", j.get("live_peak_equity"), "legacy excluded:", j.get("live_legacy_tickers"))
-    opps = scan(c)
+    opps = [o for o in scan(c) if not is_fast(o["ticker"])]
     get_state = (lambda: execution.live_state(c, j)) if mode == "live" else (lambda: paper.paper_state(j))
     state = get_state()
     engine = RiskEngine()
@@ -163,6 +164,75 @@ def _monitor_open(j, c, open_):
     return out
 
 
+def cmd_fast(a, j, c):
+    """One pass over BTC 15-minute markets (live only)."""
+    t0 = now()
+    mode = effective_mode()
+    if mode != "live":
+        print(f"[{t0}] fast: mode {mode}, nothing to do"); return
+    execution.init_live_baseline(c, j)
+    out = []
+    for t, side, res, pnl in paper.settle_trades(j, c, "live"):
+        out.append(f"SETTLED {t} {side}: result {res}, pnl {pnl:+.2f}")
+    try:
+        opps, f = scan_fast(c, FAST_STRATEGY, log=lambda *_: None)
+    except Exception as e:
+        print(f"[{t0}] fast: data feed failed ({type(e).__name__}: {e}); no entries or exits this minute")
+        print("\n".join(out)); return
+    by_key = {(o["ticker"], o["side"]): o for o in opps}
+
+    # 1) manage open 15-minute positions: sell now if the bid beats holding
+    for t in j.rows("SELECT * FROM trades WHERE mode='live' AND status='open'"):
+        if not is_fast(t["ticker"]):
+            continue
+        m = c.get_market(t["ticker"])["market"]
+        bid = float(m["yes_bid_dollars"] if t["side"] == "yes" else m.get("no_bid_dollars") or 0)
+        o = by_key.get((t["ticker"], t["side"]))
+        if o is None:
+            out.append(f"HOLD {t['ticker']} {t['side']} x{t['count']}: window no longer priced (awaiting settlement)")
+            continue
+        action, why = recommend(t, o["p_est"], o["p_low"], bid, o["minutes_to_close"])
+        if action == "EXIT":
+            st, d = execution.sell(c, j, t, bid, why)
+            out.append(f"EXIT {t['ticker']} {t['side']} x{t['count']} @ >= {bid:.2f}: {st} {d} ({why})")
+        else:
+            out.append(f"{action} {t['ticker']} {t['side']} x{t['count']}: P(win) now {o['p_est']:.3f}, bid {bid:.2f} - {why}")
+
+    # 2) entries
+    state = execution.live_state(c, j)
+    engine = RiskEngine()
+    halt = engine.halt_reasons(state)
+    best = None
+    for o in sorted(opps, key=lambda o: -o["ev_conservative"]):
+        if o["ev"] <= 0:
+            continue
+        v = validate(o, state, engine, FAST_STRATEGY)
+        if v["decision"] == "PAPER TRADE":
+            v["decision"] = "LIVE TRADE"
+            v["execution"] = execution.execute(c, j, o, v["count"], cfg=FAST_STRATEGY)
+            e = v["ev"]
+            out.append(f"LIVE ORDER {o['ticker']} {o['side']} x{v['count']:.2f} <= {o['price']:.2f} "
+                       f"(P {e.p_win:.3f} [{e.p_low:.3f}-{e.p_high:.3f}], cons. EV {e.ev_conservative:+.3f}, "
+                       f"max loss ${v['count'] * e.cost:.2f}): {v['execution']}")
+            state = execution.live_state(c, j)
+        elif best is None:
+            best = (o, v)
+    summ = f.summary()
+    head = (f"[{t0}] fast: spot {summ['spot']:.2f} rv {summ['realized_vol_ann_pct']}% dvol {summ['dvol_pct']}% "
+            f"equity ${state.equity:.2f}" + (f" HALT {halt}" if halt else ""))
+    if not any(x.startswith("LIVE ORDER") for x in out):
+        if best:
+            o, v = best
+            fails = [n for k in ("research", "quant", "risk") for n in v[k][1] if n.startswith("FAIL")]
+            out.append(f"no entry. best: {o['ticker']} {o['side'].upper()} @ {o['price']:.2f} target "
+                       f"{o['model'].get('target')} P {o['p_est']:.3f} [{o['p_low']:.3f}-{o['p_high']:.3f}] "
+                       f"mid {o['market_mid'] if o['market_mid'] is None else round(o['market_mid'], 3)} "
+                       f"{o['minutes_to_close']:.1f} min left | {'; '.join(fails)[:250]}")
+        else:
+            out.append("no entry: no side with positive EV")
+    print("\n".join([head] + ["  " + x for x in out]))
+
+
 def cmd_report(a, j, c):
     trades = j.rows("SELECT * FROM trades WHERE mode='paper'")
     live = j.rows("SELECT * FROM trades WHERE mode='live'")
@@ -206,6 +276,7 @@ def main():
     p.add_argument("--slack", action="store_true", help="post a summary to SLACK_WEBHOOK_URL")
     p = sub.add_parser("monitor"); p.add_argument("--slack", action="store_true")
     sub.add_parser("report")
+    sub.add_parser("fast")
     p = sub.add_parser("kill"); p.add_argument("state", choices=["on", "off"])
     a = ap.parse_args()
     j = Journal()

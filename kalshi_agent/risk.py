@@ -8,11 +8,13 @@ as BTC) share one bucket.
 import math
 from dataclasses import dataclass, field
 
-from .config import CORRELATION_GROUPS, KILL_SWITCH, LIMITS, RiskLimits
+from .config import CORRELATION_GROUPS, KILL_SWITCH, LIMITS, RiskLimits, is_fast
 
 
 def correlation_group(ticker: str, event_ticker: str) -> str:
     series = ticker.split("-")[0]
+    if is_fast(ticker):
+        return event_ticker          # each 15-minute window is its own bucket
     under = CORRELATION_GROUPS.get(series)
     if under:
         # same underlying on the same day moves together
@@ -82,9 +84,10 @@ class RiskEngine:
             return RiskDecision(False, 0.0, ["already hold the opposite side of this market"])
         total_open = sum(p.worst_case_loss for p in s.open)
         group_open = sum(p.worst_case_loss for p in s.open if p.group == group)
+        fast = is_fast(ticker)
         budgets = {
-            "per-trade": L.max_trade_pct * s.equity,
-            "per-event": L.max_event_pct * s.equity - group_open,
+            "per-trade": (L.fast_trade_pct if fast else L.max_trade_pct) * s.equity,
+            "per-event": (L.fast_event_pct if fast else L.max_event_pct) * s.equity - group_open,
             "total": L.max_total_pct * s.equity - total_open,
             "cash": s.cash,
         }

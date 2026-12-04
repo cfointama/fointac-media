@@ -85,3 +85,13 @@ def deribit_dvol(symbol):
     ts, close = rows[-1][0], rows[-1][4]
     return source("Deribit DVOL", f"{url}?currency={symbol}", float(close),
                   datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat(timespec="seconds"))
+
+
+def coinbase_minute_closes(symbol, minutes=60):
+    """Last `minutes` one-minute closes from Coinbase Exchange, oldest first."""
+    url = f"https://api.exchange.coinbase.com/products/{symbol}-USD/candles"
+    rows = _get(url, params={"granularity": 60})          # [time, low, high, open, close, volume], newest first
+    rows = sorted(rows, key=lambda r: r[0])[-(minutes + 1):]
+    closes = [float(r[4]) for r in rows]
+    return source("Coinbase 1-min candles", f"{url}?granularity=60", closes,
+                  datetime.fromtimestamp(rows[-1][0], timezone.utc).isoformat(timespec="seconds"))

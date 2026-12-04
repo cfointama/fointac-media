@@ -82,11 +82,11 @@ def risk_pass(opp, e, state, engine: RiskEngine, cfg=STRATEGY):
     return ok, notes, d.max_count
 
 
-def validate(opp, state, engine=None):
+def validate(opp, state, engine=None, cfg=STRATEGY):
     engine = engine or RiskEngine(LIMITS)
-    r_ok, r_notes = research_pass(opp)
-    q_ok, q_notes, e = quant_pass(opp)
-    k_ok, k_notes, count = risk_pass(opp, e, state, engine)
+    r_ok, r_notes = research_pass(opp, cfg)
+    q_ok, q_notes, e = quant_pass(opp, cfg)
+    k_ok, k_notes, count = risk_pass(opp, e, state, engine, cfg)
     if r_ok and q_ok and k_ok:
         decision = "PAPER TRADE"
     elif r_ok and q_ok:

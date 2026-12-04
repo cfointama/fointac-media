@@ -11,10 +11,14 @@ from pathlib import Path
 class RiskLimits:
     max_trade_pct: float = 0.02       # worst-case loss per trade (raised from 0.5% by owner, Dec 4)
     max_event_pct: float = 0.02       # combined worst-case loss per correlated group (raised from 1%)
-    max_total_pct: float = 0.05       # total open worst-case loss
-    daily_loss_pct: float = 0.02      # halt new trades after this realized+open loss today
-    weekly_loss_pct: float = 0.05
-    max_drawdown_pct: float = 0.10    # suspend everything below peak * (1 - this)
+    # Owner, Dec 4 evening: BTC 15-minute markets may use up to 20% of equity in ONE trade;
+    # 10% daily stop, 20% weekly, 25% drawdown. Other markets keep the 2% limits above.
+    fast_trade_pct: float = 0.20      # per trade, FAST_SERIES only
+    fast_event_pct: float = 0.20      # per 15-minute window, FAST_SERIES only
+    max_total_pct: float = 0.25       # total open worst-case loss (was 5%)
+    daily_loss_pct: float = 0.10      # halt new trades after this loss today (was 2%)
+    weekly_loss_pct: float = 0.20     # (was 5%)
+    max_drawdown_pct: float = 0.25    # suspend everything below peak * (1 - this) (was 10%)
 
 
 @dataclass(frozen=True)
@@ -38,6 +42,23 @@ class StrategyConfig:
 
 LIMITS = RiskLimits()
 STRATEGY = StrategyConfig()
+
+# 15-minute markets: settle on a 60-second BRTI average vs the previous window's
+# average. Priced minute by minute with tighter data-freshness rules.
+FAST_SERIES = {"KXBTC15M"}
+FAST_STRATEGY = StrategyConfig(
+    min_conservative_ev=0.03,   # higher bar: fast, efficient, heavily traded market
+    min_price=0.05, max_price=0.95,
+    max_spread=0.03,
+    min_minutes_to_close=2,     # no entries in the final averaging window
+    max_data_age_minutes=2,
+    max_hours_to_close=1,
+    max_unexplained_gap=0.12,
+)
+
+
+def is_fast(ticker):
+    return ticker.split("-")[0] in FAST_SERIES
 
 MODE = os.environ.get("KALSHI_AGENT_MODE", "paper")  # "paper" or "live"
 # Owner authorised automatic live orders within the risk limits (no per-order approval).

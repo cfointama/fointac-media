@@ -19,7 +19,7 @@ def strike_prob(cdf, strike_type, floor, cap, discrete=False):
     `cdf(x)` must return P(value <= x). With discrete=True (whole-degree
     temperatures) values are integers, so "< cap" means "<= cap - 1".
     """
-    if strike_type == "greater":
+    if strike_type in ("greater", "greater_or_equal"):
         return 1 - cdf(floor)
     if strike_type == "less":
         return cdf(cap - 1) if discrete else cdf(cap)

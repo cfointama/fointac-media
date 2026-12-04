@@ -105,7 +105,7 @@ def init_live_baseline(client, j: Journal):
 # Timeouts, 5xx and 409 (possible duplicate) stay UNKNOWN and stop trading.
 DEFINITE_REJECT = {400, 401, 403, 404, 410, 422, 429}
 
-def execute(client, j: Journal, opp, validated_count, code=None, engine=None):
+def execute(client, j: Journal, opp, validated_count, code=None, engine=None, cfg=STRATEGY):
     """Try to buy `validated_count` of opp's side. Returns (status, detail)."""
     if effective_mode() != "live":
         return "BLOCKED", "not in live mode"
@@ -126,25 +126,25 @@ def execute(client, j: Journal, opp, validated_count, code=None, engine=None):
     if ask is None or ask > opp["price"] + 1e-9:
         return "BLOCKED", f"executable price {ask} above validated max {opp['price']:.2f}"
     e = evaluate(opp["side"], ask, opp["p_est"], opp["p_low"], opp["p_high"],
-                 count=validated_count, slippage=STRATEGY.slippage)
-    if e.ev_conservative < STRATEGY.min_conservative_ev:
+                 count=validated_count, slippage=cfg.slippage)
+    if e.ev_conservative < cfg.min_conservative_ev:
         return "BLOCKED", f"conservative EV at executable price {e.ev_conservative:+.3f}"
     state = live_state(client, j)
     shard = int(client.get_market(opp["ticker"])["market"].get("exchange_index") or 0)
     shard_cash = float(client.get_balance(exchange_index=shard)["balance_dollars"])
-    if shard_cash < e.cost * STRATEGY.contract_step:
+    if shard_cash < e.cost * cfg.contract_step:
         return "BLOCKED", (f"no cash on exchange shard {shard} (${shard_cash:.2f}); "
                            f"account cash ${state.cash:.2f} sits on other shards")
     state = dataclasses.replace(state, cash=min(state.cash, shard_cash))
     d = (engine or RiskEngine()).size(state, opp["ticker"], opp["event_ticker"], opp["side"],
-                                      e.cost, min(validated_count, size), STRATEGY.contract_step)
+                                      e.cost, min(validated_count, size), cfg.contract_step)
     if not d.ok:
         return "BLOCKED", f"risk engine (real account): {d.reasons}"
     # Fees round up per order, so re-size with the fee at the final count.
     e2 = evaluate(opp["side"], ask, opp["p_est"], opp["p_low"], opp["p_high"],
-                  count=d.max_count, slippage=STRATEGY.slippage)
+                  count=d.max_count, slippage=cfg.slippage)
     d = (engine or RiskEngine()).size(state, opp["ticker"], opp["event_ticker"], opp["side"],
-                                      e2.cost, d.max_count, STRATEGY.contract_step)
+                                      e2.cost, d.max_count, cfg.contract_step)
     if not d.ok:
         return "BLOCKED", f"risk engine (real account, after fee rounding): {d.reasons}"
     count = d.max_count
@@ -176,3 +176,48 @@ def execute(client, j: Journal, opp, validated_count, code=None, engine=None):
             p_low=opp["p_low"], p_high=opp["p_high"], market_mid=opp["market_mid"], ev=e.ev,
             thesis=f"order {r.get('order_id')}", sources=opp["sources"]))
     return ("FILLED" if filled > 0 else "NOT FILLED"), r
+
+
+# ---------------- early exit (sell what we hold) ----------------
+
+def sell(client, j: Journal, trade, min_price, reason):
+    """Sell an open live position now, IOC, at no worse than `min_price` for our side.
+    reduce_only guarantees the order can only shrink the position, never open a new one.
+    Returns (status, detail). Partial fills split the journal row."""
+    if effective_mode() != "live":
+        return "BLOCKED", "not in live mode"
+    side, count = trade["side"], round(trade["count"], 2)
+    if side == "yes":
+        body_side, yes_price = "ask", min_price                # sell YES at >= min_price
+    else:
+        body_side, yes_price = "bid", 1 - min_price            # sell NO = buy YES at <= 1 - min NO price
+    coid = "ka-x-" + uuid.uuid5(uuid.NAMESPACE_URL, f"exit/{trade['id']}/{now()[:16]}").hex[:22]
+    body = {"ticker": trade["ticker"], "side": body_side, "count": f"{count:.2f}",
+            "price": f"{yes_price:.4f}", "time_in_force": "immediate_or_cancel",
+            "self_trade_prevention_type": "taker_at_cross", "client_order_id": coid,
+            "reduce_only": True, "cancel_order_on_pause": True}
+    j.audit("live_exit_send", {"trade_id": trade["id"], "body": body, "reason": reason})
+    try:
+        r = client.request("POST", "/portfolio/events/orders", auth=True, body=body)
+    except Exception as exc:
+        resp = getattr(exc, "response", None)
+        code, detail = getattr(resp, "status_code", None), getattr(resp, "text", "")[:300]
+        j.audit("live_exit_error", {"trade_id": trade["id"], "status": code, "body": detail})
+        if code in DEFINITE_REJECT:
+            return "REJECTED", f"exchange refused the exit (HTTP {code}) {detail}"
+        return "UNKNOWN", f"exit request failed ({exc}) {detail}; reconcile client_order_id {coid}"
+    filled = float(r.get("fill_count") or 0)
+    j.audit("live_exit_result", r)
+    if filled <= 0:
+        return "NOT FILLED", r
+    avg = float(r.get("average_fill_price") or 0)
+    exit_px = avg if side == "yes" else 1 - avg
+    fee = float(r.get("average_fee_paid") or 0) * filled
+    pnl = round(exit_px * filled - fee - trade["cost"] * filled, 4)
+    if filled + 1e-9 < count:      # keep the unsold part open as its own row
+        rest = {k: trade[k] for k in trade.keys() if k not in ("id",)}
+        rest.update(count=round(count - filled, 2), status="open")
+        j.insert("trades", rest)
+    j.update("trades", trade["id"], count=filled, status="closed", exit_price=exit_px, pnl=pnl,
+             closed_ts=now(), notes=f"sold early: {reason}; order {r.get('order_id')}")
+    return "SOLD", {"filled": filled, "exit_price": round(exit_px, 4), "pnl": pnl, "order_id": r.get("order_id")}

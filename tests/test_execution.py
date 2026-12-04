@@ -117,7 +117,7 @@ def test_without_auto_needs_approval(live, monkeypatch):
 def test_drawdown_halts_live(live):
     c = FakeClient()
     execution.init_live_baseline(c, live)
-    live.set("live_peak_equity", 80.0)                   # equity 63.28 is >10% below peak
+    live.set("live_peak_equity", 90.0)                   # equity 63.28 is >25% below peak
     assert execution.execute(c, live, OPP, 1)[0] == "BLOCKED" and not c.posted
 
 
@@ -155,3 +155,18 @@ def test_server_error_or_timeout_stays_unknown(live):
     assert execution.execute(c, live, OPP, 1)[0] == "UNKNOWN"
     c = FakeClient(error=TimeoutError("timed out"))
     assert execution.execute(c, live, OPP, 1)[0] == "UNKNOWN"
+
+
+def test_sell_is_reduce_only_ioc_and_splits_partial_fill(live):
+    c = FakeClient(fill="1.00")
+    execution.init_live_baseline(c, live)
+    execution.execute(c, live, OPP, 1.5)                 # bought 1.5 NO @ 0.86
+    t = live.rows("SELECT * FROM trades WHERE mode='live'")[0]
+    t["count"] = 2.0; live.update("trades", t["id"], count=2.0)
+    st, d = execution.sell(c, live, t, 0.90, "test")
+    path, body = c.posted[-1]
+    assert st == "SOLD" and body["reduce_only"] is True and body["time_in_force"] == "immediate_or_cancel"
+    assert body["side"] == "bid" and body["price"] == "0.1000"      # sell NO >= 0.90 == buy YES <= 0.10
+    rows = live.rows("SELECT * FROM trades WHERE mode='live' ORDER BY id")
+    assert rows[0]["status"] == "closed" and rows[0]["count"] == 1.0
+    assert rows[1]["status"] == "open" and abs(rows[1]["count"] - 1.0) < 1e-9

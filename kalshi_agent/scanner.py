@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from .config import STRATEGY
 from .ev import evaluate
 from .models.crypto import SERIES_SYMBOL, CryptoInputs
+from .models.crypto_fast import FastBTCInputs
 from .models.weather import STATIONS, WeatherInputs
 
 WEATHER_SERIES = list(STATIONS)
@@ -125,3 +126,27 @@ def scan(client, cfg=STRATEGY, log=print):
         except Exception as e:
             log(f"  {series}: SKIPPED ({e})")
     return opps
+
+
+def scan_fast(client, cfg, log=print):
+    """Price the open BTC 15-minute window(s). Market data is read right after the
+    spot so the model and the order book describe the same moment."""
+    now = datetime.now(timezone.utc)
+    f = FastBTCInputs("BTC")
+    warn = []
+    if f.disagreement > STRATEGY.max_spot_disagreement:
+        warn.append(f"Coinbase/Kraken disagree by {f.disagreement:.2%}")
+    releases = macro_calendar(client)
+    opps = []
+    for m in open_markets(client, "KXBTC15M"):
+        close = datetime.fromisoformat(m["close_time"].replace("Z", "+00:00"))
+        start = datetime.fromisoformat(m["open_time"].replace("Z", "+00:00"))
+        if not m.get("floor_strike") or start > now:
+            continue                       # target price not fixed yet
+        ev_warn = [f"scheduled {name} release at {t:%H:%M} UTC inside this window"
+                   for name, t in releases if start - timedelta(minutes=1) <= t <= close]
+        p, lo, hi = f.prob(m["strike_type"], m.get("floor_strike"), m.get("cap_strike"), m["close_time"])
+        summ = dict(f.summary(), target=m["floor_strike"])
+        opps += _build(m, "crypto", p, lo, hi, f.sources, summ, warn + ev_warn, cfg)
+    log(f"  KXBTC15M: {len(opps) // 2 or len(opps)} live window(s); spot {f.spot:.2f}")
+    return opps, f
