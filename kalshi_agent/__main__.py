@@ -4,7 +4,7 @@
   python -m kalshi_agent audit               read-only audit of the real account
   python -m kalshi_agent scan [--top N]      research, validate, rank, paper-trade the validated ones
   python -m kalshi_agent monitor             settle finished paper trades, re-check open ones
-  python -m kalshi_agent report              performance metrics
+  python -m kalshi_agent report              performance metrics, backtest, and the live/shadow gate
   python -m kalshi_agent fast                BTC 15-minute markets: settle, sell early if better, enter (run every minute)
   python -m kalshi_agent kill on|off         emergency kill switch (blocks all new trades)
 """
@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 from kalshi_client import KalshiClient
 
-from . import account, execution, notify, paper, performance
+from . import account, execution, learning, notify, paper, performance
 from .config import AUTO_EXECUTE, FAST_STRATEGY, LIMITS, KILL_SWITCH, MODE, effective_mode, is_fast
 from .db import Journal, now
 from .monitor import recommend
@@ -69,6 +69,10 @@ def cmd_scan(a, j, c):
     print(f"scan {scan_id} at {now()} (mode: {mode}{', automatic' if mode == 'live' and AUTO_EXECUTE else ''})")
     if mode == "live" and execution.init_live_baseline(c, j):
         print("live baseline set:", j.get("live_peak_equity"), "legacy excluded:", j.get("live_legacy_tickers"))
+    for t, side, res, pnl in paper.settle_trades(j, c, "shadow"):
+        print(f"settled SHADOW {t} {side}: result {res}, pnl {pnl:+.2f}")
+    learning.fetch_results(j, c, log=lambda *_: None, min_interval_min=60)
+    gk = learning.Gatekeeper(j)
     opps = [o for o in scan(c) if not is_fast(o["ticker"])]
     get_state = (lambda: execution.live_state(c, j)) if mode == "live" else (lambda: paper.paper_state(j))
     state = get_state()
@@ -96,9 +100,18 @@ def cmd_scan(a, j, c):
                 paper.open_trade(j, o, v["count"], thesis)
                 v["execution"] = ("PAPER", "simulated fill at ask")
             elif mode == "live":
-                v["decision"] = "LIVE TRADE"
-                v["execution"] = execution.execute(c, j, o, v["count"])
-                print(f"LIVE ORDER {o['ticker']} {o['side']} x{v['count']}: {v['execution']}")
+                verdict, why = gk.check(o["ticker"], o["category"])
+                if verdict == "LIVE":
+                    v["decision"] = "LIVE TRADE"
+                    v["execution"] = execution.execute(c, j, o, v["count"])
+                    print(f"LIVE ORDER {o['ticker']} {o['side']} x{v['count']}: {v['execution']}")
+                else:
+                    v["decision"] = "SHADOW"
+                    tid = learning.open_shadow(j, o, v["count"], why)
+                    v["execution"] = ("SHADOW", f"no real order: {why}")
+                    if tid:
+                        print(f"SHADOW {o['ticker']} {o['side']} x{v['count']} @ {o['price']:.2f} "
+                              f"(P {o['p_est']:.3f} vs market {o['market_mid']}): {why}")
             else:
                 v["decision"] = "WATCH"
                 v["execution"] = ("NONE", "after live cutover but live mode not enabled: no trade")
@@ -107,10 +120,10 @@ def cmd_scan(a, j, c):
     n_pos = sum(o["ev"] > 0 for o in opps)
     print(f"\n{len(opps)} priced contract sides; {n_pos} with positive point EV; "
           f"decisions: " + json.dumps({d: sum(v['decision'] == d for _, v in results)
-                                       for d in ("PAPER TRADE", "LIVE TRADE", "WATCH", "REJECT")}))
+                                       for d in ("PAPER TRADE", "LIVE TRADE", "SHADOW", "WATCH", "REJECT")}))
     tally = {}
     for o, v in results:
-        if v["decision"] not in ("PAPER TRADE", "LIVE TRADE"):
+        if v["decision"] not in ("PAPER TRADE", "LIVE TRADE", "SHADOW"):
             for name in ("research", "quant", "risk"):
                 for n in v[name][1]:
                     if n.startswith("FAIL"):
@@ -119,12 +132,13 @@ def cmd_scan(a, j, c):
     print("why candidates failed (count of contract sides):")
     for k, n in sorted(tally.items(), key=lambda x: -x[1])[:15]:
         print(f"  {n:4}  {k}")
-    shown = sorted(results, key=lambda r: ({"LIVE TRADE": 0, "PAPER TRADE": 0, "WATCH": 1, "REJECT": 2}[r[1]["decision"]],
+    shown = sorted(results, key=lambda r: ({"LIVE TRADE": 0, "PAPER TRADE": 0, "SHADOW": 0, "WATCH": 1, "REJECT": 2}[r[1]["decision"]],
                                            -r[0]["ev_conservative"]))[: a.top]
     for o, v in shown:
         print("\n" + fmt_opp(o, v))
-    if not any(v["decision"] in ("PAPER TRADE", "LIVE TRADE") for _, v in results):
+    if not any(v["decision"] in ("PAPER TRADE", "LIVE TRADE", "SHADOW") for _, v in results):
         print("\nRESULT: NO TRADE - nothing passed all three validation passes.")
+    print("gate: " + "; ".join(f"{k} {v[0]}" for k, v in sorted(gk.verdicts.items())))
     if a.slack:
         ok, msg = notify.post_slack(notify.scan_summary(scan_id, mode, results, halt, tally))
         j.audit("slack", {"ok": ok, "detail": msg})
@@ -133,7 +147,7 @@ def cmd_scan(a, j, c):
 
 def cmd_monitor(a, j, c):
     out = []
-    for mode in ("paper", "live"):
+    for mode in ("paper", "live", "shadow"):
         for t, side, res, pnl in paper.settle_trades(j, c, mode):
             out.append(f"settled {mode.upper()} {t} {side}: result {res}, pnl {pnl:+.2f}")
     open_ = j.rows("SELECT * FROM trades WHERE status='open'")
@@ -175,6 +189,9 @@ def cmd_fast(a, j, c):
     out = []
     for t, side, res, pnl in paper.settle_trades(j, c, "live"):
         out.append(f"SETTLED {t} {side}: result {res}, pnl {pnl:+.2f}")
+    for t, side, res, pnl in paper.settle_trades(j, c, "shadow"):
+        out.append(f"SETTLED SHADOW {t} {side}: result {res}, pnl {pnl:+.2f}")
+    gk = learning.Gatekeeper(j)
     try:
         opps, f = scan_fast(c, FAST_STRATEGY, log=lambda *_: None)
     except Exception as e:
@@ -215,7 +232,20 @@ def cmd_fast(a, j, c):
         if o["ev"] <= 0:
             continue
         v = validate(o, state, engine, FAST_STRATEGY)
-        if v["decision"] == "PAPER TRADE":
+        j.insert("opportunities", dict(
+            ts=now(), scan_id="fast", ticker=o["ticker"], event_ticker=o["event_ticker"],
+            category=o["category"], side=o["side"], price=o["price"], p_est=o["p_est"],
+            p_low=o["p_low"], p_high=o["p_high"], ev=o["ev"], ev_conservative=o["ev_conservative"],
+            decision=v["decision"], validation={k: v[k] for k in ("research", "quant", "risk")},
+            sources=o["sources"], model=o["model"]))
+        verdict, why = gk.check(o["ticker"], o["category"])
+        if v["decision"] == "PAPER TRADE" and verdict != "LIVE":
+            v["decision"] = "SHADOW"
+            if learning.open_shadow(j, o, v["count"], why):
+                e = v["ev"]
+                out.append(f"SHADOW {o['ticker']} {o['side']} x{v['count']:.2f} @ {o['price']:.2f} "
+                           f"(P {e.p_win:.3f} [{e.p_low:.3f}-{e.p_high:.3f}], cons. EV {e.ev_conservative:+.3f}): {why}")
+        elif v["decision"] == "PAPER TRADE":
             v["decision"] = "LIVE TRADE"
             v["execution"] = execution.execute(c, j, o, v["count"], engine=engine, cfg=FAST_STRATEGY)
             e = v["ev"]
@@ -228,7 +258,7 @@ def cmd_fast(a, j, c):
     summ = f.summary()
     head = (f"[{t0}] fast: spot {summ['spot']:.2f} rv {summ['realized_vol_ann_pct']}% dvol {summ['dvol_pct']}% "
             f"equity ${state.equity:.2f}" + (f" HALT {halt}" if halt else ""))
-    if not any(x.startswith("LIVE ORDER") for x in out):
+    if not any(x.startswith(("LIVE ORDER", "SHADOW ")) for x in out):
         if best:
             o, v = best
             fails = [n for k in ("research", "quant", "risk") for n in v[k][1] if n.startswith("FAIL")]
@@ -242,6 +272,8 @@ def cmd_fast(a, j, c):
 
 
 def cmd_report(a, j, c):
+    learning.fetch_results(j, c, log=lambda *_: None)
+    print(learning.report(j) + "\n")
     trades = j.rows("SELECT * FROM trades WHERE mode='paper'")
     live = j.rows("SELECT * FROM trades WHERE mode='live'")
     start = j.get("paper_start_equity")
