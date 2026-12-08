@@ -222,6 +222,13 @@ def test_crypto_daily_gap_is_tighter_than_weather(engine):
     assert not validate(crypto, state(), engine)["research"][0]
 
 
+def test_gap_check_applies_at_wide_spread(engine):
+    # Dec 7: PHIL B68.5 NO model 0.76 vs market 0.10 at a wide spread slipped through
+    o = opp(spread=0.07, market_mid=0.10, price=0.13, p_est=0.76, p_low=0.58, p_high=0.90,
+            ev=evaluate("yes", 0.13, 0.76, 0.58, 0.90).ev)
+    assert not validate(o, state(), engine)["research"][0]
+
+
 def test_three_cent_spread_counts_as_liquid_despite_float_error(engine):
     # Dec 5: spread 0.99 - 0.96 (= 0.030000000000000027) let a 0.73 vs 0.035 gap through
     o = opp(spread=0.99 - 0.96, market_mid=0.035, price=0.05, p_est=0.73, p_low=0.34, p_high=0.95,

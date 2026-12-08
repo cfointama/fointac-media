@@ -43,10 +43,10 @@ def research_pass(opp, cfg=STRATEGY):
     gap_limit = cfg.max_unexplained_gap
     if opp["ticker"].split("-")[0] in SERIES_SYMBOL:      # BTC/ETH daily markets
         gap_limit = min(gap_limit, cfg.crypto_daily_gap)
-    # Prices are cent values in floats: 0.99 - 0.96 == 0.030000000000000027, so compare
-    # with a tolerance or a 3-cent spread wrongly counts as "not liquid" (Dec 5 bug).
-    if mid is not None and opp["spread"] <= cfg.liquid_spread + 1e-9 and abs(opp["p_est"] - mid) > gap_limit:
-        notes.append(f"FAIL model {opp['p_est']:.2f} vs liquid market {mid:.2f}: gap too large to trust a "
+    # Applied at ANY spread (owner, Dec 8): weather trades with 25-70 point gaps at
+    # 4-7 cent spreads slipped past the old liquid-only check and mostly lost.
+    if mid is not None and abs(opp["p_est"] - mid) > gap_limit:
+        notes.append(f"FAIL model {opp['p_est']:.2f} vs market {mid:.2f}: gap too large to trust a "
                      "single model - more likely the model is missing information; needs a second independent source")
     return not any(n.startswith("FAIL") for n in notes), notes or ["evidence present and fresh"]
 
