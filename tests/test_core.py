@@ -190,21 +190,22 @@ def test_fast_market_allows_20pct_per_trade_others_keep_2pct(tmp_path):
     assert d.ok and d.max_count * 0.50 <= 2.0 + 1e-9                 # still 2%
 
 
-def test_fast_window_is_its_own_group_and_total_cap_25pct(tmp_path):
+def test_fast_window_is_its_own_group_and_total_cap_80pct(tmp_path):
     eng = RiskEngine(RiskLimits(), kill_switch_path=tmp_path / "KILL")
-    held = [Position("KXBTC15M-26DEC041500-00", "KXBTC15M-26DEC041500", "yes", 40, 20.0)]
+    held = [Position("KXBTC15M-26DEC041500-00", "KXBTC15M-26DEC041500", "yes", 40, 20.0),
+            Position("X-A-B", "X-A", "yes", 1, 55.0)]
     d = eng.size(state(open=held), "KXBTC15M-26DEC041500-00", "KXBTC15M-26DEC041500", "yes", 0.5, 1000)
     assert not d.ok                                                   # window already at 20%
     d = eng.size(state(open=held), "KXBTC15M-26DEC041515-15", "KXBTC15M-26DEC041515", "yes", 0.5, 1000)
-    assert d.ok and d.max_count * 0.5 <= 5.0 + 1e-9                   # only 25% - 20% left in total
+    assert d.ok and d.max_count * 0.5 <= 5.0 + 1e-9                   # only 80% - 75% left in total
 
 
 def test_new_loss_stops(tmp_path):
     eng = RiskEngine(RiskLimits(), kill_switch_path=tmp_path / "KILL")
-    assert eng.halt_reasons(state(equity=91.0, day_start_equity=100.0)) == []
-    assert any("daily" in r for r in eng.halt_reasons(state(equity=89.9, day_start_equity=100.0)))
+    assert eng.halt_reasons(state(equity=76.0, day_start_equity=100.0, week_start_equity=100.0)) == []
+    assert any("daily" in r for r in eng.halt_reasons(state(equity=74.9, day_start_equity=100.0)))
     assert any("drawdown" in r for r in eng.halt_reasons(
-        state(equity=74.0, peak_equity=100.0, day_start_equity=74.0, week_start_equity=74.0)))
+        state(equity=59.0, peak_equity=100.0, day_start_equity=59.0, week_start_equity=59.0)))
 
 
 def test_15m_strike_type():

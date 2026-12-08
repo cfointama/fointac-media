@@ -15,10 +15,10 @@ class RiskLimits:
     # 10% daily stop, 20% weekly, 25% drawdown. Other markets keep the 2% limits above.
     fast_trade_pct: float = 0.20      # per trade, FAST_SERIES only
     fast_event_pct: float = 0.20      # per 15-minute window, FAST_SERIES only
-    max_total_pct: float = 0.25       # total open worst-case loss (was 5%)
-    daily_loss_pct: float = 0.10      # halt new trades after this loss today (was 2%)
-    weekly_loss_pct: float = 0.20     # (was 5%)
-    max_drawdown_pct: float = 0.25    # suspend everything below peak * (1 - this) (was 10%)
+    max_total_pct: float = 0.80       # total open worst-case loss (owner, Dec 8; was 25%)
+    daily_loss_pct: float = 0.25      # halt new trades after this loss today (owner, Dec 8; was 10%)
+    weekly_loss_pct: float = 0.40     # (owner, Dec 8; was 20%)
+    max_drawdown_pct: float = 0.40    # suspend everything below peak * (1 - this) (owner, Dec 8; was 25%)
     # Owner, Dec 4 night: when BTC's realized 1-hour volatility is extreme, cap
     # one 15-minute trade (and one window) at 5% instead of 20%.
     extreme_vol_ann: float = 2.00     # 200% annualized

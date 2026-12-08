@@ -117,7 +117,7 @@ def test_without_auto_needs_approval(live, monkeypatch):
 def test_drawdown_halts_live(live):
     c = FakeClient()
     execution.init_live_baseline(c, live)
-    live.set("live_peak_equity", 90.0)                   # equity 63.28 is >25% below peak
+    live.set("live_peak_equity", 110.0)                  # equity 63.28 is >40% below peak
     assert execution.execute(c, live, OPP, 1)[0] == "BLOCKED" and not c.posted
 
 
