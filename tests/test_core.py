@@ -235,3 +235,33 @@ def test_three_cent_spread_counts_as_liquid_despite_float_error(engine):
     o = opp(spread=0.99 - 0.96, market_mid=0.035, price=0.05, p_est=0.73, p_low=0.34, p_high=0.95,
             ev=evaluate("yes", 0.05, 0.73, 0.34, 0.95).ev)
     assert not validate(o, state(), engine)["research"][0]
+
+
+# ---------- BTC 15-min priced from the live order book ----------
+
+def test_book_quotes_replace_lagging_summary():
+    from kalshi_agent.scanner import with_book_quotes, _sides
+
+    class C:
+        def get_orderbook(self, t):
+            return {"orderbook_fp": {"yes_dollars": [["0.4500", "10"], ["0.4400", "50"]],
+                                     "no_dollars": [["0.5300", "7"], ["0.5000", "9"]]}}
+    stale = {"ticker": "KXBTC15M-X", "yes_ask_dollars": "0.40", "yes_bid_dollars": "0.38"}
+    q = with_book_quotes(C(), stale)
+    sides, spread = _sides(q, 0.5, 0.45, 0.55)
+    yes = [s for s in sides if s[0] == "yes"][0]
+    no = [s for s in sides if s[0] == "no"][0]
+    assert abs(yes[1] - 0.47) < 1e-9 and yes[2] == 7          # ask = 1 - best NO bid
+    assert abs(no[1] - 0.55) < 1e-9 and no[2] == 10            # NO ask = 1 - best YES bid
+    assert abs(spread - 0.02) < 1e-9
+
+
+def test_empty_book_side_gives_no_quote():
+    from kalshi_agent.scanner import with_book_quotes, _sides
+
+    class C:
+        def get_orderbook(self, t):
+            return {"orderbook_fp": {"yes_dollars": [], "no_dollars": [["0.6000", "5"]]}}
+    sides, _ = _sides(with_book_quotes(C(), {"ticker": "T", "yes_ask_dollars": "0.3", "yes_bid_dollars": "0.2"}),
+                      0.5, 0.4, 0.6)
+    assert [s[0] for s in sides] == ["yes"]

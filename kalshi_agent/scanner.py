@@ -44,6 +44,31 @@ def _sides(m, p_yes, p_lo, p_hi):
     return out, spread
 
 
+def with_book_quotes(client, m):
+    """Replace the market summary's top-of-book with the live order book.
+
+    The /markets summary lags the book (BTC 15-min: 7-25c on every candidate that
+    passed validation on Dec 6-9), so candidates priced from it were mostly stale
+    and were blocked at the pre-send check. The book lists bids only:
+    best YES bid = top of yes_dollars; best YES ask = 1 - top NO bid."""
+    ob = client.get_orderbook(m["ticker"])
+    ob = ob.get("orderbook_fp") or ob.get("orderbook") or {}
+    yes = [(float(p), float(s)) for p, s in (ob.get("yes_dollars") or [])]
+    no = [(float(p), float(s)) for p, s in (ob.get("no_dollars") or [])]
+    q = dict(m)
+    if yes:
+        p, s = max(yes)
+        q["yes_bid_dollars"], q["yes_bid_size_fp"] = f"{p:.4f}", s
+    else:
+        q["yes_bid_dollars"], q["yes_bid_size_fp"] = "0", 0
+    if no:
+        p, s = max(no)
+        q["yes_ask_dollars"], q["yes_ask_size_fp"] = f"{1 - p:.4f}", s
+    else:
+        q["yes_ask_dollars"], q["yes_ask_size_fp"] = "0", 0
+    return q
+
+
 def _build(m, category, p, lo, hi, sources, model_summary, warnings, cfg):
     close = datetime.fromisoformat(m["close_time"].replace("Z", "+00:00"))
     mins = (close - datetime.now(timezone.utc)).total_seconds() / 60
@@ -145,8 +170,13 @@ def scan_fast(client, cfg, log=print):
             continue                       # target price not fixed yet
         ev_warn = [f"scheduled {name} release at {t:%H:%M} UTC inside this window"
                    for name, t in releases if start - timedelta(minutes=1) <= t <= close]
+        try:
+            m = with_book_quotes(client, m)   # price from the live book, not the lagging summary
+        except Exception as e:
+            log(f"  {m['ticker']}: order book unavailable ({type(e).__name__}); skipped")
+            continue
         p, lo, hi = f.prob(m["strike_type"], m.get("floor_strike"), m.get("cap_strike"), m["close_time"])
-        summ = dict(f.summary(), target=m["floor_strike"])
+        summ = dict(f.summary(), target=m["floor_strike"], priced_from="order book")
         opps += _build(m, "crypto", p, lo, hi, f.sources, summ, warn + ev_warn, cfg)
     log(f"  KXBTC15M: {len(opps) // 2 or len(opps)} live window(s); spot {f.spot:.2f}")
     return opps, f

@@ -27,6 +27,8 @@ from .models.crypto import SERIES_SYMBOL
 MIN_EVIDENCE = 30           # settled samples before a segment may trade real money
 MODEL_FIXES = {             # ignore backtest samples priced by a model version since replaced
     "crypto_daily": "2026-12-05T00:00:00+00:00",   # vol = max(implied, realized), Dec 4 23:53 UTC
+    "btc15m": "2026-12-09T17:10:00+00:00",         # priced from the live order book from here on;
+                                                    # earlier samples used a lagging summary price
 }
 GAP_LIMIT = {"crypto_daily": 0.08}                 # current validator rule; 0.15 otherwise
 DEFAULT_GAP = 0.15
