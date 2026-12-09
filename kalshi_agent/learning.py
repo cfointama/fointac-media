@@ -100,10 +100,14 @@ def trade_samples(j, modes=("live", "paper", "shadow")):
     q = "SELECT * FROM trades WHERE status='settled' AND mode IN (%s)" % ",".join("?" * len(modes))
     for t in j.rows(q, *modes):
         mid = t["market_mid"] if t["market_mid"] is not None else t["price"]
+        n = t["count"] or 1.0
+        # Per contract, like backtest samples: every result counts once, whatever its size
+        # (Dec 9: two 4-contract shadow wins outweighed 32 one-contract backtest results).
         out.append(dict(segment=segment(t["ticker"], t["category"]), ticker=t["ticker"], side=t["side"],
                         price=t["price"], p_est=t["p_est"], p_low=t["p_low"], market=mid,
-                        win=t["result"] == t["side"], pnl=t["pnl"], staked=t["cost"] * t["count"],
-                        fee=t["fee"] or 0.0, gap=t["p_est"] - mid, source=t["mode"]))
+                        win=t["result"] == t["side"], pnl=t["pnl"] / n, staked=t["cost"],
+                        fee=(t["fee"] or 0.0) / n, gap=t["p_est"] - mid, source=t["mode"],
+                        pnl_total=t["pnl"], staked_total=t["cost"] * n))
     return out
 
 
@@ -201,6 +205,7 @@ def report(j):
                 f"ROI {st['roi']:+7.1%}  fees ${st['fees']:.2f}  Brier model {st['brier_model']:.3f} "
                 f"market {st['brier_market']:.3f}")
 
+    live = [dict(x, pnl=x["pnl_total"], staked=x["staked_total"]) for x in live]
     lines.append("REAL MONEY (agent trades, settled):")
     lines.append(row("all", stats(live)))
     for seg in sorted({s["segment"] for s in live}):
@@ -218,6 +223,7 @@ def report(j):
 
     shadow = [s for s in tr if s["source"] == "shadow"]
     if shadow:
+        shadow = [dict(x, pnl=x["pnl_total"], staked=x["staked_total"]) for x in shadow]
         lines.append("\nSHADOW (simulated fills of trades the gate kept off real money):")
         for seg in sorted({s["segment"] for s in shadow}):
             lines.append(row(seg, stats([s for s in shadow if s["segment"] == seg])))

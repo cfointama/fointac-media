@@ -35,3 +35,14 @@ def test_shadow_is_recorded_once_and_never_live(tmp_path):
 def test_gatekeeper_defaults_to_shadow_without_history(tmp_path):
     j = Journal(tmp_path / "j.db")
     assert learning.Gatekeeper(j).check("KXBTC15M-26DEC081000-00")[0] == "SHADOW"
+
+
+def test_trade_size_does_not_outweigh_backtest(tmp_path):
+    j = Journal(tmp_path / "j.db")
+    for i in range(2):   # two big shadow wins
+        j.insert("trades", dict(ts="2026-12-09T20:00:00+00:00", mode="shadow", ticker=f"KXBTC15M-W{i}-00",
+                                category="crypto", side="no", count=4.0, price=0.42, fee=0.08, cost=0.45,
+                                p_est=0.52, p_low=0.5, market_mid=0.41, status="settled", result="no",
+                                pnl=2.4))
+    s = learning.trade_samples(j)
+    assert all(abs(x["pnl"] - 0.6) < 1e-9 and abs(x["staked"] - 0.45) < 1e-9 for x in s)
