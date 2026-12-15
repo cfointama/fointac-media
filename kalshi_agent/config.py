@@ -23,6 +23,10 @@ class RiskLimits:
     # one 15-minute trade (and one window) at 5% instead of 20%.
     extreme_vol_ann: float = 2.00     # 200% annualized
     extreme_vol_fast_pct: float = 0.05
+    # Owner, Dec 15: the first real BTC 15-minute trades are capped at 5% per trade (and window)
+    # until this many live 15-minute trades have been placed; then fast_trade_pct applies.
+    fast_starter_trades: int = 50
+    fast_starter_pct: float = 0.05
 
 
 @dataclass(frozen=True)

@@ -11,7 +11,7 @@ Gate (enforced in code, before any live order):
   * a segment trades LIVE only if its evidence shows the model beats the market:
       - at least MIN_EVIDENCE settled samples (backtest + paper/shadow + live trades)
       - model Brier score better than the market price's Brier score
-      - positive net ROI after fees
+      - net ROI after fees of at least MIN_ROI
   * otherwise it trades SHADOW: the order is recorded as a simulated fill at the live ask and
     settled against the real result, so evidence keeps accumulating with no money at risk.
 """
@@ -24,7 +24,8 @@ from .db import now
 from .fees import taker_fee
 from .models.crypto import SERIES_SYMBOL
 
-MIN_EVIDENCE = 30           # settled samples before a segment may trade real money
+MIN_EVIDENCE = 100          # settled samples before a segment may trade real money (owner, Dec 15; was 30)
+MIN_ROI = 0.03              # net ROI after fees a segment must show (owner, Dec 15; was > 0)
 MODEL_FIXES = {             # ignore backtest samples priced by a model version since replaced
     "crypto_daily": "2026-12-05T00:00:00+00:00",   # vol = max(implied, realized), Dec 4 23:53 UTC
     "btc15m": "2026-12-09T17:10:00+00:00",         # priced from the live order book from here on;
@@ -156,8 +157,9 @@ def gate(seg_stats):
     if st["brier_model"] >= st["brier_market"]:
         return "SHADOW", (f"model less accurate than market price (Brier {st['brier_model']:.3f} vs "
                           f"{st['brier_market']:.3f}, n={st['n']})")
-    if st["roi"] is None or st["roi"] <= 0:
-        return "SHADOW", f"no profit after fees (ROI {st['roi']:+.1%}, n={st['n']})"
+    if st["roi"] is None or st["roi"] < MIN_ROI:
+        roi = "n/a" if st["roi"] is None else f"{st['roi']:+.1%}"
+        return "SHADOW", f"net ROI {roi} below {MIN_ROI:+.0%} after fees (n={st['n']})"
     return "LIVE", (f"evidence: n={st['n']}, ROI {st['roi']:+.1%}, Brier {st['brier_model']:.3f} "
                     f"vs market {st['brier_market']:.3f}")
 

@@ -220,9 +220,13 @@ def cmd_fast(a, j, c):
     state = execution.live_state(c, j)
     rv_ann = f.rv_min * (365 * 24 * 60) ** 0.5
     limits = LIMITS
+    n_live_fast = j.rows("SELECT COUNT(*) AS n FROM trades WHERE mode='live' AND ticker LIKE 'KXBTC15M-%'")[0]["n"]
+    if n_live_fast < LIMITS.fast_starter_trades:
+        limits = dataclasses.replace(limits, fast_trade_pct=min(limits.fast_trade_pct, LIMITS.fast_starter_pct),
+                                     fast_event_pct=min(limits.fast_event_pct, LIMITS.fast_starter_pct))
     if rv_ann > LIMITS.extreme_vol_ann:
-        limits = dataclasses.replace(LIMITS, fast_trade_pct=LIMITS.extreme_vol_fast_pct,
-                                     fast_event_pct=LIMITS.extreme_vol_fast_pct)
+        limits = dataclasses.replace(limits, fast_trade_pct=min(limits.fast_trade_pct, LIMITS.extreme_vol_fast_pct),
+                                     fast_event_pct=min(limits.fast_event_pct, LIMITS.extreme_vol_fast_pct))
         out.append(f"EXTREME VOL {rv_ann:.0%} > {LIMITS.extreme_vol_ann:.0%}: 15-min cap cut to "
                    f"{LIMITS.extreme_vol_fast_pct:.0%} per trade")
     engine = RiskEngine(limits)

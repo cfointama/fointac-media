@@ -12,8 +12,14 @@ def test_gate_needs_evidence_accuracy_and_profit():
     worse = [s(True, .6, .9)] * 20 + [s(False, .6, .1)] * 20                               # market sharper
     assert learning.gate(learning.stats(worse))[0] == "SHADOW"
     good = [s(True, .8, .5)] * 24 + [s(False, .8, .5)] * 6                                 # beats market, profits
-    v, why = learning.gate(learning.stats(good))
+    assert learning.gate(learning.stats(good))[0] == "SHADOW"                              # but only 30 < 100
+    v, why = learning.gate(learning.stats(good * 4))
     assert v == "LIVE", why
+    # beats the market on accuracy but ROI after fees is under +3%: stays SHADOW
+    thin = [s(True, .55, .5)] * 53 + [s(False, .45, .5)] * 47
+    st = learning.stats(thin)
+    assert st["brier_model"] < st["brier_market"] and 0 < st["roi"] < learning.MIN_ROI
+    assert learning.gate(st)[0] == "SHADOW"
 
 
 def test_segments():
